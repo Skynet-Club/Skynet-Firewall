@@ -108,6 +108,8 @@ pub struct Sentinel {
     only_active: bool,
     /// 只显示别人用户开的
     only_others: bool,
+    /// 只显示正在监听敏感端口的应用
+    only_sensitive: bool,
     /// 标题里的域名这一刻是否被悬停（用来决定它的颜色）
     link_hot: bool,
     /// 终端连接列表按哪个方向排（底栏那对箭头切换）
@@ -255,6 +257,7 @@ impl Sentinel {
             query: String::new(),
             only_active: false,
             only_others: false,
+            only_sensitive: false,
             link_hot: false,
             conn_sort: ConnSort::default(),
             sort_by: SortBy::default(),
@@ -310,6 +313,7 @@ impl Sentinel {
             query: String::new(),
             only_active: false,
             only_others: false,
+            only_sensitive: false,
             link_hot: false,
             conn_sort: ConnSort::default(),
             sort_by: SortBy::default(),
@@ -983,6 +987,7 @@ impl Sentinel {
             &q,
             self.only_active,
             self.only_others,
+            self.only_sensitive,
             self.sort_by,
             &self.rate_order,
         )
@@ -1175,6 +1180,36 @@ impl Sentinel {
                     .stroke(Stroke::new(1.0, theme::SEP)),
             )
             .show(ui, |ui| {
+                // 敏感端口是真实监听数据，但只作为筛选条件，不再当成一个孤立的红色提示。
+                let mut risky: Vec<(u16, &'static str)> = self
+                    .snap
+                    .apps
+                    .iter()
+                    .flat_map(|a| {
+                        a.listen_ports
+                            .iter()
+                            .filter_map(|p| crate::risk::high_risk_label(*p).map(|l| (*p, l)))
+                    })
+                    .collect();
+                risky.sort_by_key(|(p, _)| *p);
+                risky.dedup_by_key(|(p, _)| *p);
+                // 没有敏感端口时，筛选条件自动失效，避免列表被一个看不见的开关清空。
+                if risky.is_empty() {
+                    self.only_sensitive = false;
+                }
+                let risky_hint = if risky.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "本机正在监听（不代表外网可达，入站是否放行取决于防火墙）：\n{}",
+                        risky
+                            .iter()
+                            .map(|(p, l)| format!("{p} · {l}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    )
+                };
+
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("{} 个应用联网", self.snap.apps.len()))
@@ -1189,41 +1224,15 @@ impl Sentinel {
                             .desired_width(170.0)
                             .font(egui::TextStyle::Body),
                     );
-                    // 两个筛子：有流量、只看别人用户的
+                    // 三个筛子：有流量、只看别人用户的、只看敏感端口的
                     filter_chip(ui, "有流量", &mut self.only_active);
                     filter_chip(ui, "他人", &mut self.only_others);
+                    if !risky.is_empty() {
+                        let label = format!("敏感端口 {}", risky.len());
+                        filter_chip_hint(ui, &label, &mut self.only_sensitive, Some(&risky_hint));
+                    }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // 敏感端口：谁在监听、防护开没开
-                        let mut risky: Vec<(u16, &'static str)> = self
-                            .snap
-                            .apps
-                            .iter()
-                            .flat_map(|a| {
-                                a.listen_ports.iter().filter_map(|p| {
-                                    crate::risk::high_risk_label(*p).map(|l| (*p, l))
-                                })
-                            })
-                            .collect();
-                        // 两个进程监听同一个端口时只算一个，标签才真的是「端口数」。
-                        risky.sort_by_key(|(p, _)| *p);
-                        risky.dedup_by_key(|(p, _)| *p);
-                        if !risky.is_empty() {
-                            let detail: String = risky
-                                .iter()
-                                .map(|(p, l)| format!("{p} · {l}"))
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            ui.label(
-                                RichText::new(format!("敏感端口 {}", risky.len()))
-                                    .size(11.0)
-                                    .color(theme::DANGER),
-                            )
-                            .on_hover_text(format!(
-                                "本机正在监听（不代表外网可达，入站是否放行取决于防火墙）：\n{detail}"
-                            ));
-                            ui.add_space(8.0);
-                        }
                         // 统计用「规则数」而不是「当前生效数」：
                         // 应用没开着时规则还在，数字不该跟着跳。
                         if self.snap.rule_count > 0 {
@@ -1406,6 +1415,7 @@ impl Sentinel {
             &q,
             self.only_active,
             self.only_others,
+            self.only_sensitive,
             self.sort_by,
             &self.rate_order,
         );
@@ -2666,15 +2676,25 @@ fn visible_apps<'a>(
     q: &str,
     only_active: bool,
     only_others: bool,
+    only_sensitive: bool,
     by: SortBy,
     frozen: &HashMap<String, f64>,
 ) -> Vec<&'a AppNet> {
     let mut list: Vec<&AppNet> = apps
         .iter()
-        .filter(|a| matches_filter(a, q, only_active, only_others))
+        .filter(|a| {
+            matches_filter(a, q, only_active, only_others)
+                && (!only_sensitive || has_sensitive_port(a))
+        })
         .collect();
     sort_apps(&mut list, by, frozen);
     list
+}
+
+fn has_sensitive_port(a: &AppNet) -> bool {
+    a.listen_ports
+        .iter()
+        .any(|p| crate::risk::high_risk_label(*p).is_some())
 }
 
 /// 按当前排序方式整理可见行。
@@ -2712,19 +2732,29 @@ fn matches_filter(a: &AppNet, q: &str, only_active: bool, only_others: bool) -> 
 
 /// 顶栏的小筛选开关。选中态用亮底，跟普通按钮区分得开。
 fn filter_chip(ui: &mut Ui, label: &str, on: &mut bool) {
+    filter_chip_hint(ui, label, on, None);
+}
+
+fn filter_chip_hint(ui: &mut Ui, label: &str, on: &mut bool, hint: Option<&str>) {
     let (fg, fill) = if *on {
         (theme::TEXT, theme::ROW_SEL)
     } else {
         (theme::FAINT, theme::FIELD)
     };
-    if ui
-        .add(
-            Button::new(RichText::new(label).size(10.5).color(fg))
-                .fill(fill)
-                .min_size(vec2(50.0, 20.0)),
-        )
-        .clicked()
-    {
+    let resp = ui.add(
+        Button::new(RichText::new(label).size(10.5).color(fg))
+            .fill(fill)
+            .min_size(vec2(50.0, 20.0)),
+    );
+    // 筛选按钮也要让读屏知道「已选中」，不能只靠底色。
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, *on, label)
+    });
+    let resp = match hint {
+        Some(h) => resp.on_hover_text(h),
+        None => resp,
+    };
+    if resp.clicked() {
         *on = !*on;
     }
 }
