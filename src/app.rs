@@ -66,6 +66,41 @@ enum SortBy {
     Rate,
 }
 
+/// 按进程账户筛选。账户口径比厂商更客观：
+/// SYSTEM / LOCAL SERVICE / NETWORK SERVICE / NT SERVICE\* 算系统，
+/// 当前登录用户算用户，其余账户算第三方。
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum OwnerFilter {
+    #[default]
+    All,
+    System,
+    User,
+    Third,
+}
+
+impl OwnerFilter {
+    fn matches(self, a: &AppNet) -> bool {
+        match self {
+            OwnerFilter::All => true,
+            OwnerFilter::System => is_system_account(&a.user),
+            OwnerFilter::User => a.mine,
+            OwnerFilter::Third => !a.mine && !is_system_account(&a.user),
+        }
+    }
+}
+
+fn is_system_account(user: &str) -> bool {
+    let u = user.trim().to_ascii_lowercase();
+    // 受保护进程读不到 token 时 user 为空，绝大多数是 SYSTEM；归系统比归第三方更不容易误导。
+    u.is_empty()
+        || u == "system"
+        || u.ends_with("\\system")
+        || u.contains("local service")
+        || u.contains("network service")
+        || u.starts_with("nt service\\")
+        || u.starts_with("nt authority\\")
+}
+
 /// 终端里连接的排序依据：按上行还是按下行。
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 enum ConnSort {
@@ -109,8 +144,8 @@ pub struct Sentinel {
     query: String,
     /// 只显示当前有流量的（速率 > 0）
     only_active: bool,
-    /// 只显示别人用户开的
-    only_others: bool,
+    /// 按进程账户筛选：全部 / 系统 / 用户 / 第三方
+    owner: OwnerFilter,
     /// 只显示正在监听敏感端口的应用
     only_sensitive: bool,
     /// 标题里的域名这一刻是否被悬停（用来决定它的颜色）
@@ -259,7 +294,7 @@ impl Sentinel {
             reconnect_tries: 0,
             query: String::new(),
             only_active: false,
-            only_others: false,
+            owner: OwnerFilter::All,
             only_sensitive: false,
             link_hot: false,
             conn_sort: ConnSort::default(),
@@ -315,7 +350,7 @@ impl Sentinel {
             reconnect_tries: 0,
             query: String::new(),
             only_active: false,
-            only_others: false,
+            owner: OwnerFilter::All,
             only_sensitive: false,
             link_hot: false,
             conn_sort: ConnSort::default(),
@@ -989,7 +1024,7 @@ impl Sentinel {
             &self.snap.apps,
             &q,
             self.only_active,
-            self.only_others,
+            self.owner,
             self.only_sensitive,
             self.sort_by,
             &self.rate_order,
@@ -1190,7 +1225,7 @@ impl Sentinel {
                 let mut risky: Vec<(u16, &'static str)> = Vec::new();
                 let mut sensitive_apps = 0usize;
                 for a in &self.snap.apps {
-                    if !matches_filter(a, &q_now, self.only_active, self.only_others) {
+                    if !matches_filter(a, &q_now, self.only_active, self.owner) {
                         continue;
                     }
                     let mut hit = false;
@@ -1239,9 +1274,25 @@ impl Sentinel {
                             .desired_width(170.0)
                             .font(egui::TextStyle::Body),
                     );
-                    // 三个筛子：有流量、只看别人用户的、只看敏感端口的
+                    // 账户筛选是单选：全部 / 系统 / 用户 / 第三方
+                    let mut picked_owner = None;
+                    for (label, value) in [
+                        ("全部", OwnerFilter::All),
+                        ("系统", OwnerFilter::System),
+                        ("用户", OwnerFilter::User),
+                        ("第三方", OwnerFilter::Third),
+                    ] {
+                        if choice_chip(ui, label, self.owner == value) {
+                            picked_owner = Some(value);
+                        }
+                    }
+                    if let Some(v) = picked_owner {
+                        self.owner = v;
+                    }
+
+                    // 独立开关：有流量、只看敏感应用
+                    ui.add_space(8.0);
                     filter_chip(ui, "有流量", &mut self.only_active);
-                    filter_chip(ui, "他人", &mut self.only_others);
                     if sensitive_apps > 0 {
                         let label = format!("敏感应用 {}", sensitive_apps);
                         filter_chip_hint(ui, &label, &mut self.only_sensitive, Some(&risky_hint));
@@ -1429,7 +1480,7 @@ impl Sentinel {
             &self.snap.apps,
             &q,
             self.only_active,
-            self.only_others,
+            self.owner,
             self.only_sensitive,
             self.sort_by,
             &self.rate_order,
@@ -2697,7 +2748,7 @@ fn visible_apps<'a>(
     apps: &'a [AppNet],
     q: &str,
     only_active: bool,
-    only_others: bool,
+    owner: OwnerFilter,
     only_sensitive: bool,
     by: SortBy,
     frozen: &HashMap<String, f64>,
@@ -2705,8 +2756,7 @@ fn visible_apps<'a>(
     let mut list: Vec<&AppNet> = apps
         .iter()
         .filter(|a| {
-            matches_filter(a, q, only_active, only_others)
-                && (!only_sensitive || has_sensitive_port(a))
+            matches_filter(a, q, only_active, owner) && (!only_sensitive || has_sensitive_port(a))
         })
         .collect();
     sort_apps(&mut list, by, frozen);
@@ -2737,11 +2787,11 @@ fn sort_apps(list: &mut [&AppNet], by: SortBy, frozen: &HashMap<String, f64>) {
 }
 
 /// 一行是否通过筛选。q 已转小写；空 q 表示不按关键词筛。
-fn matches_filter(a: &AppNet, q: &str, only_active: bool, only_others: bool) -> bool {
+fn matches_filter(a: &AppNet, q: &str, only_active: bool, owner: OwnerFilter) -> bool {
     if only_active && a.bps() < 1.0 {
         return false;
     }
-    if only_others && a.mine {
+    if !owner.matches(a) {
         return false;
     }
     if q.is_empty() {
@@ -2753,6 +2803,24 @@ fn matches_filter(a: &AppNet, q: &str, only_active: bool, only_others: bool) -> 
 }
 
 /// 顶栏的小筛选开关。选中态用亮底，跟普通按钮区分得开。
+/// 单选 chip：一组里永远有一个选中，点击只切换、不会取消。
+fn choice_chip(ui: &mut Ui, label: &str, selected: bool) -> bool {
+    let (fg, fill) = if selected {
+        (theme::TEXT, theme::ROW_SEL)
+    } else {
+        (theme::FAINT, theme::FIELD)
+    };
+    let resp = ui.add(
+        Button::new(RichText::new(label).size(10.5).color(fg))
+            .fill(fill)
+            .min_size(vec2(46.0, 20.0)),
+    );
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)
+    });
+    resp.clicked()
+}
+
 fn filter_chip(ui: &mut Ui, label: &str, on: &mut bool) {
     filter_chip_hint(ui, label, on, None);
 }
@@ -3584,24 +3652,35 @@ mod tests {
             mine: true,
             ..Default::default()
         };
-        assert!(matches_filter(&a, "", false, false));
+        assert!(matches_filter(&a, "", false, OwnerFilter::All));
         assert!(
-            matches_filter(&a, "wechat", false, false),
+            matches_filter(&a, "wechat", false, OwnerFilter::All),
             "名字应大小写不敏感"
         );
-        assert!(matches_filter(&a, "腾讯", false, false), "厂商也要能搜");
-        assert!(matches_filter(&a, "skynet", false, false), "用户也要能搜");
-        assert!(!matches_filter(&a, "飞书", false, false));
+        assert!(
+            matches_filter(&a, "腾讯", false, OwnerFilter::All),
+            "厂商也要能搜"
+        );
+        assert!(
+            matches_filter(&a, "skynet", false, OwnerFilter::All),
+            "用户也要能搜"
+        );
+        assert!(!matches_filter(&a, "飞书", false, OwnerFilter::All));
 
         // 没有流量时被「有流量」筛掉
-        assert!(!matches_filter(&a, "", true, false));
+        assert!(!matches_filter(&a, "", true, OwnerFilter::All));
         a.down_bps = 100.0;
-        assert!(matches_filter(&a, "", true, false));
+        assert!(matches_filter(&a, "", true, OwnerFilter::All));
 
-        // 自己的进程被「只看他人」筛掉
-        assert!(!matches_filter(&a, "", false, true));
+        // 当前用户 = 用户；其他非系统账户 = 第三方
+        assert!(matches_filter(&a, "", false, OwnerFilter::User));
+        assert!(!matches_filter(&a, "", false, OwnerFilter::Third));
         a.mine = false;
-        assert!(matches_filter(&a, "", false, true));
+        assert!(!matches_filter(&a, "", false, OwnerFilter::User));
+        assert!(matches_filter(&a, "", false, OwnerFilter::Third));
+        a.user = "SYSTEM".into();
+        assert!(matches_filter(&a, "", false, OwnerFilter::System));
+        assert!(!matches_filter(&a, "", false, OwnerFilter::Third));
     }
 
     /// 排序方向：点 ↑ 按上行排、点 ↓ 按下行排，两条连接的结果必须不一样。
