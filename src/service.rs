@@ -273,7 +273,7 @@ fn serve_client(pipe: HANDLE, backend: &mut WindowsBackend) {
             }
         }
 
-        if last_send.elapsed() >= Duration::from_millis(1000) {
+        if last_send.elapsed() >= Duration::from_millis(500) {
             let mut snap = backend.snapshot(0);
             snap.ts = now_unix();
 

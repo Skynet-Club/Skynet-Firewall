@@ -162,7 +162,8 @@ pub struct ConnRing {
 impl ConnRing {
     pub fn push(&mut self, n: u64) -> u64 {
         self.slots.push_back(n);
-        while self.slots.len() > 60 {
+        // 2Hz 采样下保留 120 个点，仍然覆盖一分钟。
+        while self.slots.len() > 120 {
             self.slots.pop_front();
         }
         self.slots.iter().sum()
@@ -178,14 +179,14 @@ mod conn_ring_tests {
     use super::ConnRing;
 
     #[test]
-    fn ring_keeps_sixty_slots_and_rolls() {
+    fn ring_keeps_one_minute_at_2hz_and_rolls() {
         let mut r = ConnRing::default();
         assert_eq!(r.push(4), 4);
         assert_eq!(r.push(0), 4);
-        for i in 0..70 {
+        for i in 0..130 {
             r.push(i % 2);
         }
-        assert_eq!(r.slots.len(), 60);
+        assert_eq!(r.slots.len(), 120);
         assert!(r.sum() >= 1);
     }
 }

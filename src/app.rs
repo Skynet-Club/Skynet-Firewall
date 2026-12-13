@@ -14,8 +14,8 @@ use std::fs::File;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
-/// 波形点数 = 60，一秒一个点，正好一分钟满格。
-const WAVE_LEN: usize = 60;
+/// 波形点数 = 120。服务每秒发两帧，所以仍然是一分钟满格。
+const WAVE_LEN: usize = 120;
 
 // 定宽列。波形列吃剩余宽度（窗口缩放时只有它变），其余列宽一分不动，
 /// 这样数值从 9 B/s 涨到 900 MB/s 也不会有任何一列位移。
@@ -29,6 +29,9 @@ const C_DOWN: f32 = 76.0;
 const C_BW: f32 = 86.0;
 const PAD_L: f32 = 10.0;
 const ROW_H: f32 = 32.0;
+/// 详情卡上半区固定高度：分割线锚在这里，切换应用/页签时下面的 terminal 不上下窜。
+/// 280 能放下会话/域名/敏感端口这些可选项；超出的内容在上半区内部滚动。
+const DETAIL_TOP_H: f32 = 280.0;
 
 // 总览右端的读数块：竖排三行，宽高都写死。
 // 宽度固定 = 图标那一列和数值右端都不会随数字位数移动；高度固定 = 三行永远在同一处。
@@ -1683,147 +1686,166 @@ impl Sentinel {
                     .stroke(Stroke::new(1.0, theme::SEP)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::Label::new(RichText::new(&app.name).size(14.0).color(theme::TEXT))
-                            .truncate(),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // 手绘的关闭叉：不依赖任何字形，跨平台一致
-                        let (rect, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
-                        let c = if resp.hovered() {
-                            theme::TEXT
-                        } else {
-                            theme::FAINT
-                        };
-                        let r = rect.shrink(4.5);
-                        let stroke = Stroke::new(1.4, c);
-                        ui.painter()
-                            .line_segment([r.left_top(), r.right_bottom()], stroke);
-                        ui.painter()
-                            .line_segment([r.right_top(), r.left_bottom()], stroke);
-                        if resp.clicked() {
-                            close_req = true;
+                // 上半区固定 280px：可选项多了在内部滚动，分割线不跟着上下跑。
+                egui::ScrollArea::vertical()
+                    .id_salt("detail_top")
+                    .max_height(DETAIL_TOP_H)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&app.name).size(14.0).color(theme::TEXT),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                // 手绘的关闭叉：不依赖任何字形，跨平台一致
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                                let c = if resp.hovered() {
+                                    theme::TEXT
+                                } else {
+                                    theme::FAINT
+                                };
+                                let r = rect.shrink(4.5);
+                                let stroke = Stroke::new(1.4, c);
+                                ui.painter()
+                                    .line_segment([r.left_top(), r.right_bottom()], stroke);
+                                ui.painter()
+                                    .line_segment([r.right_top(), r.left_bottom()], stroke);
+                                if resp.clicked() {
+                                    close_req = true;
+                                }
+                            });
+                        });
+                        ui.add_space(2.0);
+                        let sub = format!("{} · {}", app.vendor, app.user);
+                        ui.add(
+                            egui::Label::new(RichText::new(&sub).size(11.0).color(theme::FAINT))
+                                .truncate(),
+                        )
+                        .on_hover_text(&sub);
+                        ui.add_space(10.0);
+
+                        kv(ui, "可执行文件", &short_exe(&app.exe));
+                        if !app.session.is_empty() {
+                            kv(ui, "会话", &app.session);
                         }
-                    });
-                });
-                ui.add_space(2.0);
-                let sub = format!("{} · {}", app.vendor, app.user);
-                ui.add(
-                    egui::Label::new(RichText::new(&sub).size(11.0).color(theme::FAINT)).truncate(),
-                )
-                .on_hover_text(&sub);
-                ui.add_space(10.0);
-
-                kv(ui, "可执行文件", &short_exe(&app.exe));
-                if !app.session.is_empty() {
-                    kv(ui, "会话", &app.session);
-                }
-                kv(
-                    ui,
-                    "用户",
-                    if app.user.is_empty() {
-                        "无法读取（受保护进程）"
-                    } else {
-                        &app.user
-                    },
-                );
-                kv(
-                    ui,
-                    "进程",
-                    &format!("{} 个 · PID {}", app.pids.len(), pid_list(&app.pids)),
-                );
-                kv(ui, "连接", &format!("{} 条", app.conns));
-                // 只有事件源真的在跑才显示；没有就别摆一个恒为 0 的噪音行
-                let conns_per_min = self.conn_rings.get(&app.key).map(|r| r.sum()).unwrap_or(0);
-                if conns_per_min > 0 {
-                    kv(ui, "新建连接", &format!("{conns_per_min} / 分钟"));
-                }
-                kv(ui, "监听端口", &ports_detail(&app.listen_ports));
-                if !app.domains.is_empty() {
-                    // 跟端口一个口径：前三个列出，多了给计数，别撑爆一行
-                    let head = app
-                        .domains
-                        .iter()
-                        .take(3)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join("、");
-                    let shown = if app.domains.len() > 3 {
-                        format!("{head} 等 {} 个", app.domains.len())
-                    } else {
-                        head
-                    };
-                    kv(ui, "域名", &shown);
-                }
-                let risky: Vec<String> = app
-                    .listen_ports
-                    .iter()
-                    .filter_map(|p| crate::risk::high_risk_label(*p).map(|l| format!("{p} · {l}")))
-                    .collect();
-                if !risky.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("敏感端口").size(11.0).color(theme::DANGER));
-                        ui.label(
-                            RichText::new(risky.join("、"))
-                                .size(11.0)
-                                .color(theme::DANGER),
+                        kv(
+                            ui,
+                            "用户",
+                            if app.user.is_empty() {
+                                "无法读取（受保护进程）"
+                            } else {
+                                &app.user
+                            },
                         );
-                    });
-                }
-                kv(ui, "累计上行", &human_bytes(app.total_up));
-                kv(ui, "累计下行", &human_bytes(app.total_down));
+                        kv(
+                            ui,
+                            "进程",
+                            &format!("{} 个 · PID {}", app.pids.len(), pid_list(&app.pids)),
+                        );
+                        let conn_label = if app.conn_list.len() < app.conns {
+                            format!("{} 条 · 显示 {}", app.conns, app.conn_list.len())
+                        } else {
+                            format!("{} 条", app.conns)
+                        };
+                        kv(ui, "连接", &conn_label);
+                        // 只有事件源真的在跑才显示；没有就别摆一个恒为 0 的噪音行
+                        let conns_per_min =
+                            self.conn_rings.get(&app.key).map(|r| r.sum()).unwrap_or(0);
+                        if conns_per_min > 0 {
+                            kv(ui, "新建连接", &format!("{conns_per_min} / 分钟"));
+                        }
+                        kv(ui, "监听端口", &ports_detail(&app.listen_ports));
+                        if !app.domains.is_empty() {
+                            // 跟端口一个口径：前三个列出，多了给计数，别撑爆一行
+                            let head = app
+                                .domains
+                                .iter()
+                                .take(3)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join("、");
+                            let shown = if app.domains.len() > 3 {
+                                format!("{head} 等 {} 个", app.domains.len())
+                            } else {
+                                head
+                            };
+                            kv(ui, "域名", &shown);
+                        }
+                        let risky: Vec<String> = app
+                            .listen_ports
+                            .iter()
+                            .filter_map(|p| {
+                                crate::risk::high_risk_label(*p).map(|l| format!("{p} · {l}"))
+                            })
+                            .collect();
+                        if !risky.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("敏感端口").size(11.0).color(theme::DANGER));
+                                ui.label(
+                                    RichText::new(risky.join("、"))
+                                        .size(11.0)
+                                        .color(theme::DANGER),
+                                );
+                            });
+                        }
+                        kv(ui, "累计上行", &human_bytes(app.total_up));
+                        kv(ui, "累计下行", &human_bytes(app.total_down));
 
-                ui.add_space(10.0);
-                // 两个动作并排：拦截（可逆）/ 解除，关闭进程（不可逆，要点两次）。
-                // 图标手画，不引 SVG 管线：只有三个形状，为它加 resvg 会把二进制抬大一截。
-                ui.horizontal(|ui| {
-                    // 两个动作之间留一点气口，并用一条竖线分组；
-                    // 间距由 item_spacing 同时作用在竖线两侧。
-                    ui.spacing_mut().item_spacing.x = 11.0;
-                    let (label, icon, fg, hint) = if app.blocked {
-                        (
-                            "解除拦截",
-                            ActionIcon::Check,
-                            theme::DIM,
-                            "解除拦截，恢复这个应用的网络",
-                        )
-                    } else {
-                        (
-                            "拦截",
-                            ActionIcon::Ban,
-                            theme::DANGER,
-                            "断掉这个应用的全部网络（出站+入站，可解除）",
-                        )
-                    };
-                    if action_button(ui, icon, label, fg, hint) {
-                        block_req = true;
-                    }
+                        ui.add_space(10.0);
+                        // 两个动作并排：拦截（可逆）/ 解除，关闭进程（不可逆，要点两次）。
+                        // 图标手画，不引 SVG 管线：只有三个形状，为它加 resvg 会把二进制抬大一截。
+                        ui.horizontal(|ui| {
+                            // 两个动作之间留一点气口，并用一条竖线分组；
+                            // 间距由 item_spacing 同时作用在竖线两侧。
+                            ui.spacing_mut().item_spacing.x = 11.0;
+                            let (label, icon, fg, hint) = if app.blocked {
+                                (
+                                    "解除拦截",
+                                    ActionIcon::Check,
+                                    theme::DIM,
+                                    "解除拦截，恢复这个应用的网络",
+                                )
+                            } else {
+                                (
+                                    "拦截",
+                                    ActionIcon::Ban,
+                                    theme::DANGER,
+                                    "断掉这个应用的全部网络（出站+入站，可解除）",
+                                )
+                            };
+                            if action_button(ui, icon, label, fg, hint) {
+                                block_req = true;
+                            }
 
-                    action_divider(ui);
+                            action_divider(ui);
 
-                    // 关闭进程：第一次点变成「确认关闭」，3 秒内再点才真发信号。
-                    // 杀进程不可逆，值一步误触的代价比多点一次大得多。
-                    let confirming = self
-                        .kill_confirm
-                        .as_ref()
-                        .map(|(k, t)| k == &app.key && *t > std::time::Instant::now())
-                        .unwrap_or(false);
-                    let (ktext, kfg) = if confirming {
-                        ("确认关闭", theme::DANGER)
-                    } else {
-                        ("关闭进程", theme::WARN)
-                    };
-                    if action_button(
-                        ui,
-                        ActionIcon::Power,
-                        ktext,
-                        kfg,
-                        "强制结束该应用的进程（不可撤销）",
-                    ) {
-                        kill_req = true;
-                    }
-                });
+                            // 关闭进程：第一次点变成「确认关闭」，3 秒内再点才真发信号。
+                            // 杀进程不可逆，值一步误触的代价比多点一次大得多。
+                            let confirming = self
+                                .kill_confirm
+                                .as_ref()
+                                .map(|(k, t)| k == &app.key && *t > std::time::Instant::now())
+                                .unwrap_or(false);
+                            let (ktext, kfg) = if confirming {
+                                ("确认关闭", theme::DANGER)
+                            } else {
+                                ("关闭进程", theme::WARN)
+                            };
+                            if action_button(
+                                ui,
+                                ActionIcon::Power,
+                                ktext,
+                                kfg,
+                                "强制结束该应用的进程（不可撤销）",
+                            ) {
+                                kill_req = true;
+                            }
+                        });
+                    }); // detail_top
 
                 ui.add_space(12.0);
                 ui.separator();
@@ -1917,26 +1939,14 @@ impl Sentinel {
                     ConnTab::Udp => "  没有 udp 连接",
                 };
 
-                // 「另有 N 条」放在 terminal 上方，不占底部：
-                // terminal 的底边必须和详情卡左右内边距对齐（12px）。
-                if app.conn_list.len() < app.conns {
-                    ui.label(
-                        RichText::new(format!(
-                            "另有 {} 条未在详情中显示（阻断仍会全部断开）",
-                            app.conns - app.conn_list.len()
-                        ))
-                        .monospace()
-                        .size(10.0)
-                        .color(MATRIX_DIM),
-                    );
-                    ui.add_space(4.0);
-                }
-
                 // 终端填满分割线以下的剩余高度，而不是写死 12 行再在底部留一大块空白。
                 // terminal_frame 的上下内边距各 6px，裁掉后内容区高度就正好抵到卡片底边。
                 const TERM_FRAME_V: f32 = 12.0;
                 let body_h = (ui.available_height() - TERM_FRAME_V).max(MIN_TERM_BODY_H);
                 terminal_frame().show(ui, |ui| {
+                    // UDP 没有数据时也占满整宽，不能缩成一行文字的宽度。
+                    let full_w = ui.available_width();
+                    ui.set_min_width(full_w);
                     ui.set_min_height(body_h);
                     ui.set_max_height(body_h);
                     if shown.is_empty() {
