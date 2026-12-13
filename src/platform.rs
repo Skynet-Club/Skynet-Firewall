@@ -1235,6 +1235,28 @@ pub mod windows {
     }
 }
 
+/// 主显示器工作区的右下角（逻辑点，已按系统 DPI 换算）。
+/// 工作区已经排除了任务栏，火柴盒贴上去不会被任务栏盖住。
+pub fn work_area_bottom_right() -> Option<(f32, f32)> {
+    use ::windows::Win32::Foundation::RECT;
+    use ::windows::Win32::UI::HiDpi::GetDpiForSystem;
+    use ::windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA};
+
+    let mut rect = RECT::default();
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut rect as *mut RECT as *mut core::ffi::c_void),
+            Default::default(),
+        )
+        .ok()?;
+    }
+    let dpi = unsafe { GetDpiForSystem() } as f32;
+    let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
+    Some((rect.right as f32 / scale, rect.bottom as f32 / scale))
+}
+
 pub fn backend() -> impl Backend {
     windows::WindowsBackend::new()
 }

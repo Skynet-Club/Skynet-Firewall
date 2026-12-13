@@ -425,21 +425,23 @@ impl Sentinel {
             crate::mini::W,
             crate::mini::H,
         )));
-        // 右下角对齐：缩完把窗口挪到「原外框右下角 − 新尺寸」。
-        // 不动位置的话，合成器会保持左上角，小窗看起来贴在大窗的左上角。
-        //
-        // `outer_rect` 可能拿不到（X11 下窗口在移动过之前不报位置），这时按屏幕右下角兜底——
-        // 总之不能原地缩小，那样用户看到的永远是"缩到了左上"。
-        let target = match outer {
-            Some(r) => egui::pos2(r.max.x - crate::mini::W, r.max.y - crate::mini::H),
+        // 缩完直接贴系统工作区的右下角，而不是跟着原大窗的位置。
+        // 工作区排除了任务栏；留 12px 呼吸位，和详情卡的内边距同一套节奏。
+        const EDGE: f32 = 12.0;
+        let target = match crate::platform::work_area_bottom_right() {
+            Some((right, bottom)) => egui::pos2(
+                right - crate::mini::W - EDGE,
+                bottom - crate::mini::H - EDGE,
+            ),
             None => {
+                // API 失败时退回 egui 报的显示器尺寸，不原地缩小。
                 let mon = ctx.input(|i| {
                     i.viewport()
                         .monitor_size
                         .unwrap_or_else(|| egui::vec2(1920.0, 1080.0))
                 });
-                eprintln!("收进火柴盒：拿不到窗口位置，按屏幕右下角兜底");
-                egui::pos2(mon.x - crate::mini::W - 22.0, mon.y - crate::mini::H - 22.0)
+                eprintln!("收进火柴盒：拿不到系统工作区，按显示器右下角兜底");
+                egui::pos2(mon.x - crate::mini::W - EDGE, mon.y - crate::mini::H - EDGE)
             }
         };
         eprintln!("收进火柴盒：挪到 ({}, {})", target.x, target.y);
