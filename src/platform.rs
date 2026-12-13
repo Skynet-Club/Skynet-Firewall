@@ -982,11 +982,11 @@ pub mod windows {
             // 用户点过拦截的应用：在跑就标 blocked；没在跑补一行占位，
             // 否则规则在磁盘上、界面上却看不到，也就没地方解除。
             for key in self.guard.rule_keys() {
+                // 不管应用当前在不在跑，都补一次过滤器：引擎重开 / 会话被关
+                // 之后，没在跑的应用也要在它出现前就把规则挂好。
+                self.guard.enforce(&key);
                 if let Some(a) = apps.iter_mut().find(|a| a.key == key) {
                     a.blocked = true;
-                    // WFP 过滤器按 app-id 生效，进程重启不需要重新绑定；
-                    // 这里只处理「引擎重开 / 会话被关」后的补挂。
-                    self.guard.enforce(&key);
                 } else {
                     let exe = crate::firewall::exe_from_key(&key)
                         .unwrap_or_default()
