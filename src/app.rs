@@ -1064,6 +1064,27 @@ impl Sentinel {
         }
     }
 
+    /// 「关闭进程」的两步确认。详情卡和右键菜单共用，行为不会走偏。
+    fn request_kill(&mut self, app: &AppNet) {
+        match kill_step(
+            self.kill_confirm.as_ref(),
+            &app.key,
+            std::time::Instant::now(),
+        ) {
+            KillStep::Fire => {
+                self.send(Cmd::Kill {
+                    key: app.key.clone(),
+                    exe: app.exe.clone(),
+                });
+                self.kill_confirm = None;
+            }
+            KillStep::Arm(until) => {
+                self.kill_confirm = Some((app.key.clone(), until));
+                self.notice = Some(("再点一次确认关闭进程".into(), theme::WARN));
+            }
+        }
+    }
+
     /// 自绘标题栏：标题 + 官网外链 + 窗口按钮，整条空白处可拖动。
     ///
     /// 关掉了系统装饰才有这一条——只有自绘才能把外链图标放进标题行。
@@ -1373,6 +1394,9 @@ impl Sentinel {
         }
 
         let mut clicked_row: Option<String> = None;
+        // 右键菜单只置标志，动作在循环外做，避免借 self 的 UI 闭包里再借一次。
+        let mut ctx_block: Option<String> = None;
+        let mut ctx_kill: Option<String> = None;
 
         // 三个筛子：搜索词（名字/厂商/用户）、有流量、只看他人。
         // 过滤只影响显示，不影响采集与拦截状态。
@@ -1436,6 +1460,54 @@ impl Sentinel {
                             format!("{} · {} · {}", app.name, app.vendor, app.user),
                         )
                     });
+                    // 右键：与详情卡同一套动作和视觉（图标 + 中文 + 竖线分组）。
+                    let confirming = self
+                        .kill_confirm
+                        .as_ref()
+                        .map(|(k, t)| k == &app.key && *t > std::time::Instant::now())
+                        .unwrap_or(false);
+                    row_resp.context_menu(|ui| {
+                        ui.set_min_width(190.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 11.0;
+                            let (label, icon, fg, hint) = if app.blocked {
+                                (
+                                    "解除拦截",
+                                    ActionIcon::Check,
+                                    theme::DIM,
+                                    "解除拦截，恢复这个应用的网络",
+                                )
+                            } else {
+                                (
+                                    "拦截",
+                                    ActionIcon::Ban,
+                                    theme::DANGER,
+                                    "断掉这个应用的全部网络（出站+入站，可解除）",
+                                )
+                            };
+                            if action_button(ui, icon, label, fg, hint) {
+                                ctx_block = Some(app.key.clone());
+                                ui.close();
+                            }
+                            action_divider(ui);
+                            let (ktext, kfg) = if confirming {
+                                ("确认关闭", theme::DANGER)
+                            } else {
+                                ("关闭进程", theme::WARN)
+                            };
+                            if action_button(
+                                ui,
+                                ActionIcon::Power,
+                                ktext,
+                                kfg,
+                                "强制结束该应用的进程（不可撤销）",
+                            ) {
+                                ctx_kill = Some(app.key.clone());
+                                ui.close();
+                            }
+                        });
+                    });
+
                     // 列表行不弹 tooltip：右侧详情卡已经承担完整信息，
                     // 悬停弹窗会挡住相邻行、打断扫视。
                     if was_clicked {
@@ -1556,6 +1628,22 @@ impl Sentinel {
                 }
             });
 
+        if let Some(key) = ctx_block {
+            if let Some(app) = self.snap.apps.iter().find(|a| a.key == key).cloned() {
+                self.selected = Some(key);
+                self.user_picked = true;
+                self.detail_open = true;
+                self.toggle_block(&app);
+            }
+        }
+        if let Some(key) = ctx_kill {
+            if let Some(app) = self.snap.apps.iter().find(|a| a.key == key).cloned() {
+                self.selected = Some(key);
+                self.user_picked = true;
+                self.detail_open = true;
+                self.request_kill(&app);
+            }
+        }
         if let Some(key) = clicked_row {
             self.selected = Some(key);
             self.user_picked = true;
@@ -1703,11 +1791,7 @@ impl Sentinel {
                         block_req = true;
                     }
 
-                    ui.label(
-                        RichText::new("|")
-                            .size(11.5)
-                            .color(theme::FAINT.gamma_multiply(0.45)),
-                    );
+                    action_divider(ui);
 
                     // 关闭进程：第一次点变成「确认关闭」，3 秒内再点才真发信号。
                     // 杀进程不可逆，值一步误触的代价比多点一次大得多。
@@ -1879,23 +1963,7 @@ impl Sentinel {
             self.toggle_block(&app);
         }
         if kill_req {
-            match kill_step(
-                self.kill_confirm.as_ref(),
-                &app.key,
-                std::time::Instant::now(),
-            ) {
-                KillStep::Fire => {
-                    self.send(Cmd::Kill {
-                        key: app.key.clone(),
-                        exe: app.exe.clone(),
-                    });
-                    self.kill_confirm = None;
-                }
-                KillStep::Arm(until) => {
-                    self.kill_confirm = Some((app.key.clone(), until));
-                    self.notice = Some(("再点一次确认关闭进程".into(), theme::WARN));
-                }
-            }
+            self.request_kill(&app);
         }
     }
 }
@@ -2398,6 +2466,15 @@ fn paint_action_icon(p: &egui::Painter, r: Rect, icon: ActionIcon, color: Color3
 ///
 /// 不用 `Button` 是因为要把图标和文字当成一组固定间距排版：`Button` 的图文混排
 /// 会各自加 padding，两个按钮的图标位置对不齐。
+/// 两个幽灵动作之间的低对比度竖线。详情卡和右键菜单共用。
+fn action_divider(ui: &mut Ui) {
+    ui.label(
+        RichText::new("|")
+            .size(11.5)
+            .color(theme::FAINT.gamma_multiply(0.45)),
+    );
+}
+
 fn action_button(ui: &mut Ui, icon: ActionIcon, label: &str, fg: Color32, hint: &str) -> bool {
     let font = FontId::proportional(11.5);
     let tw = ui
