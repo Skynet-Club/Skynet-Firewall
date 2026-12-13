@@ -1174,8 +1174,8 @@ impl Sentinel {
                     filter_chip(ui, "他人", &mut self.only_others);
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // 高危端口：谁在监听、防护开没开
-                        let risky: Vec<(u16, &'static str)> = self
+                        // 敏感端口：谁在监听、防护开没开
+                        let mut risky: Vec<(u16, &'static str)> = self
                             .snap
                             .apps
                             .iter()
@@ -1185,6 +1185,9 @@ impl Sentinel {
                                 })
                             })
                             .collect();
+                        // 两个进程监听同一个端口时只算一个，标签才真的是「端口数」。
+                        risky.sort_by_key(|(p, _)| *p);
+                        risky.dedup_by_key(|(p, _)| *p);
                         if !risky.is_empty() {
                             let detail: String = risky
                                 .iter()
@@ -1192,11 +1195,13 @@ impl Sentinel {
                                 .collect::<Vec<_>>()
                                 .join("\n");
                             ui.label(
-                                RichText::new(format!("高危端口 {}", risky.len()))
+                                RichText::new(format!("敏感端口 {}", risky.len()))
                                     .size(11.0)
                                     .color(theme::DANGER),
                             )
-                            .on_hover_text(format!("本机正在监听：\n{detail}"));
+                            .on_hover_text(format!(
+                                "本机正在监听（不代表外网可达，入站是否放行取决于防火墙）：\n{detail}"
+                            ));
                             ui.add_space(8.0);
                         }
                         // 统计用「规则数」而不是「当前生效数」：
@@ -1478,7 +1483,7 @@ impl Sentinel {
                             .circle_filled(pos2(x + 2.0, y), 2.6, theme::WARN);
                     }
                     let name_x = if app.mine { x } else { x + 10.0 };
-                    // 监听高危端口的应用名字用警示色，扫一眼就能挑出来
+                    // 监听敏感端口的应用名字用警示色，扫一眼就能挑出来
                     let has_risk = app
                         .listen_ports
                         .iter()
@@ -1638,11 +1643,11 @@ impl Sentinel {
                     });
                 });
                 ui.add_space(2.0);
-                ui.label(
-                    RichText::new(format!("{} · {}", app.vendor, app.user))
-                        .size(11.0)
-                        .color(theme::FAINT),
-                );
+                let sub = format!("{} · {}", app.vendor, app.user);
+                ui.add(
+                    egui::Label::new(RichText::new(&sub).size(11.0).color(theme::FAINT)).truncate(),
+                )
+                .on_hover_text(&sub);
                 ui.add_space(10.0);
 
                 kv(ui, "可执行文件", &short_exe(&app.exe));
@@ -1693,7 +1698,7 @@ impl Sentinel {
                     .collect();
                 if !risky.is_empty() {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("高危端口").size(11.0).color(theme::DANGER));
+                        ui.label(RichText::new("敏感端口").size(11.0).color(theme::DANGER));
                         ui.label(
                             RichText::new(risky.join("、"))
                                 .size(11.0)
@@ -2894,7 +2899,10 @@ fn kv(ui: &mut Ui, key: &str, value: &str) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(key).size(11.0).color(theme::FAINT));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(value).size(11.0).color(theme::DIM));
+            // 长路径必须截断，否则会从右侧一路顶到左边的标签上；
+            // 完整值放悬停提示里。
+            ui.add(egui::Label::new(RichText::new(value).size(11.0).color(theme::DIM)).truncate())
+                .on_hover_text(value);
         });
     });
 }

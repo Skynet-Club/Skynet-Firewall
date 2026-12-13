@@ -1,4 +1,4 @@
-# 天网哨兵 · Windows 版（skynet-firewall-for-Windows）
+﻿# 天网哨兵 · Windows 版（skynet-firewall-for-Windows）
 
 从 Linux 版 `skynet-firewall` 剥离出来的纯 Windows 实现：看住这台机器上联网的进程，
 并按应用一键断网。没有 `/proc`、eBPF、cgroup、nftables 代码，也不依赖 WSL。
@@ -9,7 +9,7 @@
 - 一键阻断：按 **exe 路径** 断掉这个应用，不影响同终端里的其他程序
 - 阻断规则持久化：关掉界面、重启机器后规则还在，应用一出现就自动拦住
 
-> 版本：0.3.2。观测与按应用阻断（WFP）可用，GUI 不再提权；
+> 版本：0.3.3。观测与按应用阻断（WFP）可用，GUI 不再提权；
 > 自动入站端口防护（Linux 版的三档安全级别）还没做。
 
 ---
@@ -177,7 +177,7 @@ cargo build --release
 - `src/app.rs`：界面
 - `src/model.rs`：NDJSON 协议类型
 - `src/ledger.rs`：账本
-- `src/risk.rs`：高危端口提示
+- `src/risk.rs`：敏感端口提示
 
 ## 路线图
 
