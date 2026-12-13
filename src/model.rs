@@ -2,11 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-/// 安全级别。协议保留，Windows 第一版固定 `Low`。
+/// 安全级别。协议保留，这一版固定 `Low`。
 ///
-/// 自动入站防护需要 WFP 才能正确排除回环（Windows 防火墙的 program/port 规则
-/// 无法表达「除 loopback 外」），所以这一版不做，界面也不显示档位滑块。
-/// 应用级的按应用拦截不受影响。
+/// 自动入站端口防护属于策略层，还没实现；界面也不显示档位滑块。
+/// 应用级的 WFP 按应用拦截不受影响。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SecurityLevel {
@@ -112,7 +111,7 @@ pub struct Snapshot {
     pub apps: Vec<AppNet>,
     /// 采集出错时告诉界面上的人，而不是静默显示 0。
     pub error: Option<String>,
-    /// 拦截计数器。Windows 防火墙不提供按规则的计数，恒为 0；
+    /// 拦截计数器。WFP 不提供按过滤器的计数，恒为 0；
     /// 字段保留是为了协议兼容。
     #[serde(default)]
     pub blocked_pkts: u64,

@@ -20,9 +20,14 @@ $snap.apps |
     Select-Object -First 10 name, user, session, conns, up_bps, down_bps |
     Format-Table -AutoSize
 
-Write-Host "== 本程序添加的防火墙规则 =="
-$rules = netsh advfirewall firewall show rule name=all | Out-String
-($rules -split "`r?`n") | Where-Object { $_ -match "SkynetFirewall-" } | ForEach-Object { $_.Trim() }
+Write-Host "== WFP =="
+$procs = Get-Process fwhelper -ErrorAction SilentlyContinue
+if ($procs) {
+    Write-Host ("fwhelper 在运行（pid " + (($procs | ForEach-Object { $_.Id }) -join ", ") + "）：WFP 动态过滤器随它存在")
+} else {
+    Write-Host "fwhelper 未运行：WFP 动态会话已关闭，过滤器应已由内核摘除"
+}
+Write-Host "（WFP 过滤器不出现在 netsh advfirewall 的规则列表里，这是预期行为）"
 
 Write-Host "== 账本 =="
 $ledger = Join-Path $env:ProgramData "SkynetFirewall\ledger"

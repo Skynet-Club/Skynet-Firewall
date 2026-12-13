@@ -1,28 +1,36 @@
-//! 按应用阻断（Windows 第一版）。
+//! 按应用阻断（Windows Filtering Platform）。
 //!
-//! 做法：给目标 exe 在 Windows 防火墙里加两条 `program=` 规则（出站 + 入站），
-//! 规则名由应用键哈希得到，卸载时按名字删掉。然后按五元组断掉已建立的
-//! IPv4 连接（`SetTcpEntry` + `DELETE_TCB`）——防火墙规则只管新连接，
-//! 不掐旧的，用户会看到「点了阻断还在传」。
+//! 每个被拦截的应用加四条 WFP 过滤器：
+//! - `ALE_AUTH_CONNECT_V4` / `V6`：出站连接授权时 block；
+//! - `ALE_AUTH_RECV_ACCEPT_V4` / `V6`：入站连接授权时 block。
 //!
-//! 语义边界（必须让用户知道）：
-//! - 按 **exe 路径** 匹配，这个 exe 的所有实例都断，不区分用户；
-//! - 不填 `remoteip`，所以是本机所有网络；
-//! - Windows 防火墙不提供拦截计数器，`counters()` 恒为 (0, 0)；
-//! - IPv6 已建立连接无法用 `SetTcpEntry` 删除，规则生效后新连接仍会被挡。
+//! 条件只有两个：
+//! - `ALE_APP_ID` = `FwpmGetAppIdFromFileName0(exe)`，即按进程路径匹配；
+//! - `FLAGS` 不含 `FWP_CONDITION_FLAG_IS_LOOPBACK`，避免把本机回环流量断掉。
 //!
-//! 为什么不直接上 WFP：WFP 的 app-id 过滤更精确、可按用户，但需要自己
-//! 建 provider/sublayer/filter，代码量和排障成本高一个数量级。第一版先用
-//! Windows 防火墙把「按应用断网」跑通，`Guard` 的接口保持不变，后续可替换。
+//! 会话是 **dynamic** 的（`FWPM_SESSION_FLAG_DYNAMIC`）：helper 一退出，
+//! 内核自动删掉本次会话加的过滤器，不会在系统里留下幽灵规则。用户意图仍写
+//! `rules.json`，下次 helper 启动时重新加。
+//!
+//! 为什么不保留 0.1 的 netsh 方案：`program=` 规则只能整程序，且规则会一直
+//! 留在 Windows 防火墙里；WFP 能做 app-id + 条件组合，生命周期也更干净。
+//!
+//! 仍然存在的边界：
+//! - 按 exe 路径匹配，不区分用户；同一 exe 的所有实例一起断；
+//! - WFP 只拦新连接，已建立的连接用 `SetTcpEntry` 单独断（仅 IPv4）；
+//! - WFP 不提供按过滤器的计数器。
 
 use crate::model::Conn;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::process::Command;
+use windows::core::{GUID, PCWSTR, PWSTR};
+use windows::Wdk::NetworkManagement::WindowsFilteringPlatform as wfpk;
+use windows::Win32::Foundation::{HANDLE, NTSTATUS, STATUS_FWP_ALREADY_EXISTS};
+use windows::Win32::NetworkManagement::WindowsFilteringPlatform as wfp;
+use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
-const RULE_PREFIX: &str = "SkynetFirewall";
-/// 不弹控制台窗口。`CREATE_NO_WINDOW`
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const PROVIDER_KEY: GUID = GUID::from_u128(0x4b1e9d2a_7c3f_4e58_9a6b_1c2d3e4f5a60);
+const SUBLAYER_KEY: GUID = GUID::from_u128(0x4b1e9d2a_7c3f_4e58_9a6b_1c2d3e4f5a61);
 
 pub fn data_dir() -> PathBuf {
     std::env::var_os("ProgramData")
@@ -35,102 +43,57 @@ pub fn rules_file() -> PathBuf {
     data_dir().join("rules.json")
 }
 
-fn applied_file() -> PathBuf {
-    data_dir().join("applied.json")
-}
-
 fn pid_file() -> PathBuf {
     data_dir().join("helper.pid")
 }
 
-/// 应用键 → exe 路径。键的格式是 `exe#uid`，Windows 版 uid 恒为 0。
+/// 应用键 → exe 路径。键的格式是 `exe#0`，Windows 版 uid 恒为 0。
 pub fn exe_from_key(key: &str) -> Option<&str> {
     key.rsplit_once('#').map(|(exe, _)| exe).or(Some(key))
 }
 
-fn hash64(s: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in s.as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
+fn absolute_exe(exe: &str) -> bool {
+    exe.len() >= 3
+        && exe.as_bytes()[1] == b':'
+        && (exe.as_bytes()[2] == b'\\' || exe.as_bytes()[2] == b'/')
 }
 
-/// 规则名只由应用键决定，重启后能按同一名字删干净。
-fn rule_name(key: &str, direction: &str) -> String {
-    format!("{RULE_PREFIX}-{:016x}-{direction}", hash64(key))
+fn nt_ok(status: NTSTATUS) -> bool {
+    status.0 >= 0
 }
 
-fn run_netsh(args: &[String]) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    let out = Command::new("netsh")
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("启动 netsh 失败：{e}"))?;
-    if out.status.success() {
-        Ok(())
+fn nt_err(what: &str, status: NTSTATUS) -> String {
+    format!("{what}失败（WFP 0x{:08X}）", status.0 as u32)
+}
+
+fn win32_err(what: &str, code: u32) -> String {
+    format!("{what}失败（Win32 {code}）")
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 四条过滤器对应的层。顺序固定，便于日志和测试。
+fn layers() -> [GUID; 4] {
+    [
+        wfp::FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+        wfp::FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+        wfp::FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+        wfp::FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+    ]
+}
+
+fn layer_name(layer: &GUID) -> &'static str {
+    if *layer == wfp::FWPM_LAYER_ALE_AUTH_CONNECT_V4 {
+        "connect-v4"
+    } else if *layer == wfp::FWPM_LAYER_ALE_AUTH_CONNECT_V6 {
+        "connect-v6"
+    } else if *layer == wfp::FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4 {
+        "recv-v4"
     } else {
-        // netsh 的输出是控制台代码页（中文系统是 GBK），这里不做转码，
-        // 只给出可操作的提示；具体原因看事件查看器或手动跑同一条命令。
-        let code = out.status.code().unwrap_or(-1);
-        Err(format!(
-            "netsh 返回 {code}（需要管理员权限，或防火墙服务未运行）"
-        ))
+        "recv-v6"
     }
-}
-
-/// 规则参数单独构造，测试才能锁住「带空格的 exe 路径必须是一个 argv」。
-fn add_rule_args(name: &str, exe: &str, direction: &str) -> Vec<String> {
-    vec![
-        "advfirewall".into(),
-        "firewall".into(),
-        "add".into(),
-        "rule".into(),
-        format!("name={name}"),
-        format!("dir={direction}"),
-        "action=block".into(),
-        format!("program={exe}"),
-        "enable=yes".into(),
-        "profile=any".into(),
-        "description=Skynet Firewall per-app block".into(),
-    ]
-}
-
-fn delete_rule_args(name: &str) -> Vec<String> {
-    vec![
-        "advfirewall".into(),
-        "firewall".into(),
-        "delete".into(),
-        "rule".into(),
-        format!("name={name}"),
-    ]
-}
-
-fn rule_exists(name: &str) -> bool {
-    use std::os::windows::process::CommandExt;
-    let name_arg = format!("name={name}");
-    Command::new("netsh")
-        .args(["advfirewall", "firewall", "show", "rule", &name_arg])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-fn add_rule(name: &str, exe: &str, direction: &str) -> Result<(), String> {
-    // 同名规则已存在时 netsh 会报错；先删再建，保证幂等。
-    // 不存在时 delete 会返回非 0，这里故意忽略，紧接着的 add 才是结果。
-    let _ = run_netsh(&delete_rule_args(name));
-    run_netsh(&add_rule_args(name, exe, direction))
-}
-
-fn delete_rule(name: &str) -> Result<(), String> {
-    if !rule_exists(name) {
-        return Ok(());
-    }
-    run_netsh(&delete_rule_args(name))
 }
 
 fn process_alive(pid: u32) -> bool {
@@ -152,84 +115,75 @@ fn process_alive(pid: u32) -> bool {
 pub struct Guard {
     /// 用户意图（`exe#0`）。关掉界面也不清，下次启动重新生效。
     rules: BTreeSet<String>,
-    /// 当前真正挂在防火墙上的规则：key → 规则名。
-    applied: BTreeMap<String, Vec<String>>,
-    /// 启动阶段积累的错误（没提权、路径不可用），由 helper 塞进第一帧 notice。
+    /// WFP 引擎句柄。None = 没提权 / 打开失败 / 已 release。
+    engine: Option<HANDLE>,
+    /// 当前会话里每个应用挂着的过滤器 id。
+    applied: BTreeMap<String, Vec<u64>>,
+    /// 启动阶段的问题（没提权、规则恢复失败），由 helper 塞进第一帧 notice。
     startup_note: Option<String>,
 }
 
 impl Guard {
-    /// 只观测、不碰防火墙的实例（`fwhelper --once` 用）。
-    /// 不能走 `new()`：那会清掉正在运行的 helper 挂着的规则。
+    /// 只观测、不碰 WFP 的实例（`fwhelper --once` 用）。
     pub fn observer() -> Self {
         Self {
             rules: BTreeSet::new(),
+            engine: None,
             applied: BTreeMap::new(),
             startup_note: None,
         }
     }
 
     pub fn new() -> Self {
-        // 没提权就不要碰 ProgramData：否则会以普通用户身份把目录建出来，
-        // 之后管理员写进去的规则和账本就落在用户可改的位置，「证据」就不成立了。
+        // 没提权就不要碰 ProgramData：否则会把证据目录建在用户可改的位置。
         if !crate::platform::windows::is_elevated() {
             return Self {
                 rules: read_rules(),
+                engine: None,
                 applied: BTreeMap::new(),
                 startup_note: Some("未以管理员运行，已保存的拦截规则不会生效".to_string()),
             };
         }
 
-        let dir = data_dir();
-        let _ = std::fs::create_dir_all(&dir);
-
-        let mut note = None;
-        match claim_pid_file() {
-            Ok(true) => {}
+        let _ = std::fs::create_dir_all(data_dir());
+        let note = match claim_pid_file() {
+            Ok(true) => None,
             Ok(false) => {
-                // 别接管、也别清理：另一个 helper 正在用这些规则。
+                // 另一个 helper 正在用它的 dynamic 会话；别接管。
                 return Self {
                     rules: read_rules(),
+                    engine: None,
                     applied: BTreeMap::new(),
                     startup_note: Some("已有一个 fwhelper 在运行，本次不接管防火墙".to_string()),
                 };
             }
-            Err(e) => note = Some(format!("写 helper.pid 失败：{e}")),
-        }
+            Err(e) => Some(format!("写 helper.pid 失败：{e}")),
+        };
 
-        // 上一次进程可能被强杀，盘上记着的规则名要先删掉，避免留下幽灵规则。
-        let old = read_applied();
-        for name in old.values().flatten() {
-            let _ = delete_rule(name);
-        }
         let rules = read_rules();
-        // applied.json 也可能在「加完规则、还没写盘」的窗口里被强杀。
-        // 规则名是确定性的，按用户意图再删一遍，双保险。
-        for key in &rules {
-            let _ = delete_rule(&rule_name(key, "out"));
-            let _ = delete_rule(&rule_name(key, "in"));
-        }
-        write_applied(&BTreeMap::new());
-
         let mut g = Self {
             rules,
+            engine: None,
             applied: BTreeMap::new(),
             startup_note: note,
         };
 
-        // 用户意图直接落到防火墙上：应用没在跑也先建规则，等它出现就生效。
-        if !g.rules.is_empty() {
-            if !crate::platform::windows::is_elevated() {
-                g.startup_note = Some("未以管理员运行，已保存的拦截规则不会生效".to_string());
-            } else {
-                for key in g.rules.clone() {
-                    if let Some(exe) = exe_from_key(&key) {
-                        if let Err(e) = g.apply(&key, exe) {
-                            g.startup_note = Some(format!("恢复拦截规则失败：{e}"));
-                            break;
+        match g.open_engine() {
+            Ok(()) => {
+                if !g.rules.is_empty() {
+                    let keys: Vec<String> = g.rules.clone().into_iter().collect();
+                    for key in keys {
+                        if let Err(e) = g.add_app(&key) {
+                            // 一个应用卸了/路径失效不该让其余规则也起不来。
+                            if g.startup_note.is_none() {
+                                g.startup_note = Some(format!("恢复拦截规则失败：{e}"));
+                            }
                         }
                     }
                 }
+            }
+            Err(e) => {
+                g.startup_note = Some(format!("WFP 初始化失败：{e}"));
             }
         }
         g
@@ -251,49 +205,60 @@ impl Guard {
         self.rules.contains(key)
     }
 
-    /// 添加意图并立刻落到防火墙。失败时意图仍保留：
-    /// 用户点过就记住，下次启动继续尝试。
+    /// 添加意图并立刻落到 WFP。失败时意图仍保留（下次启动继续尝试）。
     pub fn block(&mut self, key: &str, _pids: &[i32]) -> Result<(), String> {
-        let exe = exe_from_key(key)
-            .filter(|e| e.contains('\\') || e.contains(':'))
-            .ok_or_else(|| "拿不到该应用的可执行文件路径，无法按程序拦截".to_string())?
-            .to_string();
+        if !crate::platform::windows::is_elevated() {
+            return Err("需要管理员权限才能改 WFP".to_string());
+        }
+        if !exe_from_key(key).map(absolute_exe).unwrap_or(false) {
+            return Err("拿不到该应用的可执行文件全路径，无法按程序拦截".to_string());
+        }
 
         self.rules.insert(key.to_string());
         self.save_rules();
-        self.apply(key, &exe)
+
+        if self.engine.is_none() {
+            // 引擎还没起来（启动时失败/被 release）：重开并恢复全部意图。
+            self.open_engine()?;
+            self.apply_all();
+            self.applied
+                .contains_key(key)
+                .then_some(())
+                .ok_or_else(|| "过滤器没有挂上（应用路径可能不可用）".to_string())
+        } else {
+            self.add_app(key)
+        }
     }
 
     pub fn unblock(&mut self, key: &str) -> Result<(), String> {
         if !crate::platform::windows::is_elevated() {
-            return Err("需要管理员权限才能改 Windows 防火墙".to_string());
+            return Err("需要管理员权限才能改 WFP".to_string());
         }
         self.rules.remove(key);
         self.save_rules();
-        self.remove_applied(key);
+        self.remove_app(key);
         Ok(())
     }
 
-    /// 摘掉当前生效的防火墙规则，但保留用户意图。GUI 关闭 / helper 退出走这里。
+    /// 关掉 dynamic 会话，内核自动摘掉本次加的所有过滤器；用户意图保留。
     pub fn release(&mut self) -> Result<(), String> {
-        for (_, names) in std::mem::take(&mut self.applied) {
-            for name in names {
-                let _ = delete_rule(&name);
-            }
-        }
-        write_applied(&self.applied);
+        self.close_engine();
         Ok(())
     }
 
-    /// 进程重启、规则被外部删掉时补回来。每帧调用成本很低（只查内存）。
+    /// 进程重启、引擎被外部关闭时补挂。每帧调用成本很低（只查内存）。
     pub fn enforce(&mut self, key: &str) {
-        if self.applied.contains_key(key) {
+        if !self.rules.contains(key) {
             return;
         }
-        if let Some(exe) = exe_from_key(key) {
-            if exe.contains('\\') || exe.contains(':') {
-                let _ = self.apply(key, exe);
+        if self.engine.is_none() {
+            if crate::platform::windows::is_elevated() && self.open_engine().is_ok() {
+                self.apply_all();
             }
+            return;
+        }
+        if !self.applied.contains_key(key) {
+            let _ = self.add_app(key);
         }
     }
 
@@ -301,33 +266,142 @@ impl Guard {
         (0, 0)
     }
 
-    fn apply(&mut self, key: &str, exe: &str) -> Result<(), String> {
-        if !crate::platform::windows::is_elevated() {
-            return Err("需要管理员权限才能改 Windows 防火墙".to_string());
+    fn open_engine(&mut self) -> Result<(), String> {
+        self.close_engine();
+
+        let session = wfp::FWPM_SESSION0 {
+            flags: wfp::FWPM_SESSION_FLAG_DYNAMIC,
+            ..Default::default()
+        };
+        let mut engine = HANDLE::default();
+        let status = unsafe {
+            wfpk::FwpmEngineOpen0(
+                PCWSTR(std::ptr::null()),
+                RPC_C_AUTHN_WINNT,
+                None,
+                Some(&session),
+                &mut engine,
+            )
+        };
+        if !nt_ok(status) {
+            return Err(nt_err("打开 WFP 引擎", status));
         }
-        let out_name = rule_name(key, "out");
-        let in_name = rule_name(key, "in");
-        add_rule(&out_name, exe, "out")?;
-        if let Err(e) = add_rule(&in_name, exe, "in") {
-            let _ = delete_rule(&out_name);
-            return Err(e);
+
+        let mut provider_name = wide("Skynet Firewall");
+        let mut provider_desc = wide("Skynet Firewall per-app filters");
+        let provider = wfp::FWPM_PROVIDER0 {
+            providerKey: PROVIDER_KEY,
+            displayData: wfp::FWPM_DISPLAY_DATA0 {
+                name: PWSTR(provider_name.as_mut_ptr()),
+                description: PWSTR(provider_desc.as_mut_ptr()),
+            },
+            flags: 0,
+            providerData: wfp::FWP_BYTE_BLOB::default(),
+            serviceName: PWSTR(std::ptr::null_mut()),
+        };
+        let status = unsafe { wfpk::FwpmProviderAdd0(engine, &provider, None) };
+        if !nt_ok(status) && status != STATUS_FWP_ALREADY_EXISTS {
+            let _ = unsafe { wfpk::FwpmEngineClose0(engine) };
+            return Err(nt_err("注册 WFP provider", status));
         }
-        self.applied
-            .insert(key.to_string(), vec![out_name, in_name]);
-        write_applied(&self.applied);
+
+        let mut sub_name = wide("Skynet Firewall");
+        let mut sub_desc = wide("Per-application block filters");
+        let mut provider_key = PROVIDER_KEY;
+        let sublayer = wfp::FWPM_SUBLAYER0 {
+            subLayerKey: SUBLAYER_KEY,
+            displayData: wfp::FWPM_DISPLAY_DATA0 {
+                name: PWSTR(sub_name.as_mut_ptr()),
+                description: PWSTR(sub_desc.as_mut_ptr()),
+            },
+            providerKey: &mut provider_key,
+            weight: u16::MAX,
+            ..Default::default()
+        };
+        let status = unsafe { wfpk::FwpmSubLayerAdd0(engine, &sublayer, None) };
+        if !nt_ok(status) && status != STATUS_FWP_ALREADY_EXISTS {
+            let _ = unsafe { wfpk::FwpmEngineClose0(engine) };
+            return Err(nt_err("注册 WFP sublayer", status));
+        }
+
+        self.engine = Some(engine);
+        self.applied.clear();
         Ok(())
     }
 
-    fn remove_applied(&mut self, key: &str) {
-        if let Some(names) = self.applied.remove(key) {
-            for name in names {
-                let _ = delete_rule(&name);
+    fn close_engine(&mut self) {
+        if let Some(engine) = self.engine.take() {
+            let _ = unsafe { wfpk::FwpmEngineClose0(engine) };
+        }
+        self.applied.clear();
+    }
+
+    fn apply_all(&mut self) {
+        let keys: Vec<String> = self.rules.clone().into_iter().collect();
+        for key in keys {
+            if let Err(e) = self.add_app(&key) {
+                if self.startup_note.is_none() {
+                    self.startup_note = Some(format!("恢复拦截规则失败：{e}"));
+                }
             }
-            write_applied(&self.applied);
-        } else {
-            // 内存里没有也按固定名字删一次，处理「上次没删干净」的情况。
-            let _ = delete_rule(&rule_name(key, "out"));
-            let _ = delete_rule(&rule_name(key, "in"));
+        }
+    }
+
+    fn add_app(&mut self, key: &str) -> Result<(), String> {
+        let Some(engine) = self.engine else {
+            return Err("WFP 引擎未启动".to_string());
+        };
+        let exe = exe_from_key(key)
+            .filter(|e| absolute_exe(e))
+            .ok_or_else(|| "拿不到可执行文件全路径".to_string())?;
+
+        // 同一个应用重复拦截：先把旧过滤器删掉，避免 id 泄漏。
+        self.remove_app(key);
+
+        let mut path = wide(exe);
+        let mut blob: *mut wfp::FWP_BYTE_BLOB = std::ptr::null_mut();
+        let code = unsafe { wfp::FwpmGetAppIdFromFileName0(PCWSTR(path.as_mut_ptr()), &mut blob) };
+        if code != 0 || blob.is_null() {
+            return Err(win32_err("生成 app-id", code));
+        }
+
+        let begin = unsafe { wfpk::FwpmTransactionBegin0(engine, 0) };
+        if !nt_ok(begin) {
+            free_blob(blob);
+            return Err(nt_err("开始 WFP 事务", begin));
+        }
+
+        let mut ids = Vec::new();
+        for layer in layers() {
+            match add_filter(engine, &layer, blob, key) {
+                Ok(id) => ids.push(id),
+                Err(e) => {
+                    let _ = unsafe { wfpk::FwpmTransactionAbort0(engine) };
+                    free_blob(blob);
+                    return Err(e);
+                }
+            }
+        }
+
+        let commit = unsafe { wfpk::FwpmTransactionCommit0(engine) };
+        free_blob(blob);
+        if !nt_ok(commit) {
+            let _ = unsafe { wfpk::FwpmTransactionAbort0(engine) };
+            return Err(nt_err("提交 WFP 事务", commit));
+        }
+
+        self.applied.insert(key.to_string(), ids);
+        Ok(())
+    }
+
+    fn remove_app(&mut self, key: &str) {
+        let Some(ids) = self.applied.remove(key) else {
+            return;
+        };
+        if let Some(engine) = self.engine {
+            for id in ids {
+                let _ = unsafe { wfpk::FwpmFilterDeleteById0(engine, id) };
+            }
         }
     }
 
@@ -352,10 +426,81 @@ impl Default for Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        // 正常退出会先走 release()；这里兜底，保证 helper 退出后不留幽灵规则。
-        let _ = self.release();
+        // dynamic session：关句柄即摘掉本次加的所有过滤器。
+        self.close_engine();
         release_pid_file();
     }
+}
+
+fn add_filter(
+    engine: HANDLE,
+    layer: &GUID,
+    blob: *mut wfp::FWP_BYTE_BLOB,
+    key: &str,
+) -> Result<u64, String> {
+    let mut conditions = [
+        wfp::FWPM_FILTER_CONDITION0 {
+            fieldKey: wfp::FWPM_CONDITION_ALE_APP_ID,
+            matchType: wfp::FWP_MATCH_EQUAL,
+            conditionValue: wfp::FWP_CONDITION_VALUE0 {
+                r#type: wfp::FWP_BYTE_BLOB_TYPE,
+                Anonymous: wfp::FWP_CONDITION_VALUE0_0 { byteBlob: blob },
+            },
+        },
+        wfp::FWPM_FILTER_CONDITION0 {
+            fieldKey: wfp::FWPM_CONDITION_FLAGS,
+            // 「不包含 loopback 标记」→ 只挡真实网络流量。
+            matchType: wfp::FWP_MATCH_FLAGS_NONE_SET,
+            conditionValue: wfp::FWP_CONDITION_VALUE0 {
+                r#type: wfp::FWP_UINT32,
+                Anonymous: wfp::FWP_CONDITION_VALUE0_0 {
+                    uint32: wfp::FWP_CONDITION_FLAG_IS_LOOPBACK,
+                },
+            },
+        },
+    ];
+
+    let mut name = wide(&format!("SkynetFirewall-{}-{}", key, layer_name(layer)));
+    let mut desc = wide("Skynet Firewall per-app block");
+    let mut filter = wfp::FWPM_FILTER0 {
+        displayData: wfp::FWPM_DISPLAY_DATA0 {
+            name: PWSTR(name.as_mut_ptr()),
+            description: PWSTR(desc.as_mut_ptr()),
+        },
+        layerKey: *layer,
+        subLayerKey: SUBLAYER_KEY,
+        weight: wfp::FWP_VALUE0 {
+            r#type: wfp::FWP_EMPTY,
+            Anonymous: Default::default(),
+        },
+        numFilterConditions: conditions.len() as u32,
+        filterCondition: conditions.as_mut_ptr(),
+        action: wfp::FWPM_ACTION0 {
+            r#type: wfp::FWP_ACTION_BLOCK,
+            Anonymous: wfp::FWPM_ACTION0_0 {
+                calloutKey: GUID::from_u128(0),
+            },
+        },
+        ..Default::default()
+    };
+
+    // 显式把临时缓冲区的生命周期拉到调用之后（阅读时别误以为可以提前释放）。
+    let name_ptr = name.as_mut_ptr();
+    let desc_ptr = desc.as_mut_ptr();
+    filter.displayData.name = PWSTR(name_ptr);
+    filter.displayData.description = PWSTR(desc_ptr);
+
+    let mut id = 0u64;
+    let status = unsafe { wfpk::FwpmFilterAdd0(engine, &filter, None, Some(&mut id)) };
+    if !nt_ok(status) {
+        return Err(nt_err("添加 WFP 过滤器", status));
+    }
+    Ok(id)
+}
+
+fn free_blob(blob: *mut wfp::FWP_BYTE_BLOB) {
+    let mut raw = blob as *mut core::ffi::c_void;
+    unsafe { wfpk::FwpmFreeMemory0(&mut raw) };
 }
 
 fn read_rules() -> BTreeSet<String> {
@@ -372,20 +517,6 @@ fn read_rules() -> BTreeSet<String> {
         .collect()
 }
 
-fn read_applied() -> BTreeMap<String, Vec<String>> {
-    let Ok(text) = std::fs::read_to_string(applied_file()) else {
-        return BTreeMap::new();
-    };
-    serde_json::from_str(&text).unwrap_or_default()
-}
-
-fn write_applied(applied: &BTreeMap<String, Vec<String>>) {
-    let _ = std::fs::write(
-        applied_file(),
-        serde_json::to_string_pretty(applied).unwrap_or_default(),
-    );
-}
-
 fn claim_pid_file() -> Result<bool, String> {
     let path = pid_file();
     if let Ok(text) = std::fs::read_to_string(&path) {
@@ -399,31 +530,6 @@ fn claim_pid_file() -> Result<bool, String> {
     Ok(true)
 }
 
-/// 运维入口：`fwhelper --release`。按 applied.json 摘掉所有规则，不动用户意图。
-pub fn release_all() -> Result<(), String> {
-    let applied = read_applied();
-    let mut first_err = None;
-    for name in applied.values().flatten() {
-        if let Err(e) = delete_rule(name) {
-            first_err.get_or_insert(e);
-        }
-    }
-    // 规则名是确定性的：applied.json 丢了也能按用户意图把规则清干净。
-    for key in read_rules() {
-        for dir in ["out", "in"] {
-            if let Err(e) = delete_rule(&rule_name(&key, dir)) {
-                first_err.get_or_insert(e);
-            }
-        }
-    }
-    write_applied(&BTreeMap::new());
-    release_pid_file();
-    match first_err {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
-}
-
 pub fn release_pid_file() {
     let path = pid_file();
     let mine = std::process::id().to_string();
@@ -435,7 +541,32 @@ pub fn release_pid_file() {
     }
 }
 
-/// 断掉已经建立的 IPv4 TCP 连接。规则只管新连接，这一步不能省。
+/// 运维入口：`fwhelper --release`。
+///
+/// WFP 是 dynamic 会话，进程退出时过滤器已经由内核摘掉；这里只做 pid 文件清理。
+pub fn release_all() -> Result<(), String> {
+    release_pid_file();
+    Ok(())
+}
+
+/// 运维自检：在 dynamic 会话里给一个真实 exe 挂上四条过滤器，立刻关闭会话。
+/// 不写 rules.json，不影响用户设置。
+pub fn selftest(exe: &str) -> Result<(), String> {
+    if !crate::platform::windows::is_elevated() {
+        return Err("需要管理员权限".to_string());
+    }
+    if !absolute_exe(exe) {
+        return Err(format!("不是绝对路径：{exe}"));
+    }
+    let mut g = Guard::observer();
+    g.open_engine()?;
+    let key = format!("{exe}#0");
+    let result = g.add_app(&key);
+    g.close_engine();
+    result
+}
+
+/// 断掉已经建立的 IPv4 TCP 连接。WFP 只管新连接，这一步不能省。
 pub fn kill_established(conns: &[Conn]) {
     use std::net::Ipv4Addr;
     use windows::Win32::NetworkManagement::IpHelper::{
@@ -485,40 +616,20 @@ mod tests {
     }
 
     #[test]
-    fn rule_names_are_stable_and_direction_specific() {
-        let a = rule_name(r"C:\App\a.exe#0", "out");
-        let b = rule_name(r"C:\App\a.exe#0", "out");
-        let c = rule_name(r"C:\App\a.exe#0", "in");
-        assert_eq!(a, b);
-        assert_ne!(a, c);
-        assert!(a.starts_with("SkynetFirewall-"));
+    fn only_absolute_windows_paths_can_be_blocked() {
+        assert!(absolute_exe(r"C:\App\a.exe"));
+        assert!(absolute_exe(r"D:/App/a.exe"));
+        assert!(!absolute_exe("MsMpEng.exe"));
+        assert!(!absolute_exe(r"App\a.exe"));
     }
 
     #[test]
-    fn different_apps_get_different_names() {
-        assert_ne!(
-            rule_name(r"C:\App\a.exe#0", "out"),
-            rule_name(r"C:\App\b.exe#0", "out")
-        );
-    }
-
-    #[test]
-    fn program_path_with_spaces_stays_one_argument() {
-        let exe = r"C:\Program Files\Some App\app.exe";
-        let args = add_rule_args("SkynetFirewall-x-out", exe, "out");
-        assert!(args.contains(&format!("program={exe}")));
-        assert!(args.contains(&"action=block".to_string()));
-        assert!(args.contains(&"dir=out".to_string()));
-        assert!(args.contains(&"profile=any".to_string()));
-        // 路径不能被拆成两段
-        assert!(!args.iter().any(|a| a == "Files\\Some"));
-    }
-
-    #[test]
-    fn delete_uses_the_same_rule_name() {
-        let name = rule_name(r"C:\App\a.exe#0", "in");
-        let args = delete_rule_args(&name);
-        assert_eq!(args[2], "delete");
-        assert!(args.contains(&format!("name={name}")));
+    fn all_four_ale_layers_are_covered() {
+        let l = layers();
+        assert_eq!(l.len(), 4);
+        assert_eq!(l[0], wfp::FWPM_LAYER_ALE_AUTH_CONNECT_V4);
+        assert_eq!(l[1], wfp::FWPM_LAYER_ALE_AUTH_CONNECT_V6);
+        assert_eq!(l[2], wfp::FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4);
+        assert_eq!(l[3], wfp::FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6);
     }
 }

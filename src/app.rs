@@ -1081,9 +1081,9 @@ impl Sentinel {
     }
 
     fn toggle_block(&mut self, app: &AppNet) {
-        // 没有特权时改不了防火墙，直接说清楚，别让按钮点了像坏了一样。
+        // 没有特权时改不了 WFP，直接说清楚，别让按钮点了像坏了一样。
         if !self.snap.privileged {
-            self.notice = Some(("要改 Windows 防火墙需要管理员授权".into(), theme::WARN));
+            self.notice = Some(("要改 WFP 过滤规则需要管理员授权".into(), theme::WARN));
             return;
         }
         let blocked = app.blocked;
@@ -1242,7 +1242,7 @@ impl Sentinel {
                             )
                             .on_hover_text(
                                 "规则存在磁盘上，关掉界面或重启后仍然生效。\n\
-                                 Windows 防火墙不提供按规则的拦截计数。",
+                                 WFP 不提供按过滤器的拦截计数。",
                             );
                         }
 

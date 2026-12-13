@@ -1,7 +1,7 @@
 //! 天网哨兵 · Windows 版。
 //!
-//! 从 Linux 版剥离出来的纯 Windows 实现：只保留 Windows 观测后端、
-//! Windows 防火墙阻断、egui 界面与托盘。Linux 的 /proc、eBPF、cgroup、
+//! 从 Linux 版剥离出来的纯 Windows 实现：只保留 Win32 观测后端、
+//! WFP 按应用阻断、egui 界面与托盘。Linux 的 /proc、eBPF、cgroup、
 //! nftables 代码不在这个仓库里。
 //!
 //! 两个二进制：

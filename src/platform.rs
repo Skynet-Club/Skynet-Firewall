@@ -4,8 +4,7 @@
 //! `GetPerTcpConnectionEStats` 取每条 TCP 连接的累计字节，两次采样差分。
 //!
 //! 阻断不在这里：`Backend::block` 委托给 `crate::firewall::Guard`，
-//! 由 helper 用 Windows 防火墙的 `program=` 规则实现（第一版），
-//! 后续可替换成 WFP `FwpmFilterAdd` 的 app-id 过滤，界面无需改动。
+//! 由 helper 用 WFP 的 `ALE_APP_ID` 过滤器实现，界面无需知道内核细节。
 
 use crate::model::{Conn, SecurityLevel, Snapshot};
 
@@ -25,7 +24,7 @@ pub mod windows {
     //! - 连接清单来自 `GetExtendedTcpTable` / `GetExtendedUdpTable`，自带 pid；
     //! - pid → 可执行路径走 Toolhelp32 快照 + `QueryFullProcessImageNameW`；
     //! - TCP 字节速率用 `GetPerTcpConnectionEStats`（IPv4 与 IPv6 各一路）两次采样差分；
-    //! - 阻断委托给 `crate::firewall::Guard`（Windows 防火墙 `program=` 规则）。
+    //! - 阻断委托给 `crate::firewall::Guard`（WFP `ALE_APP_ID` 过滤器）。
 
     use super::Backend;
     use crate::firewall::Guard;
@@ -985,8 +984,8 @@ pub mod windows {
             for key in self.guard.rule_keys() {
                 if let Some(a) = apps.iter_mut().find(|a| a.key == key) {
                     a.blocked = true;
-                    // Windows 防火墙规则按路径生效，进程重启不需要重新绑定；
-                    // 这里只处理「规则被外部删掉」的补挂。
+                    // WFP 过滤器按 app-id 生效，进程重启不需要重新绑定；
+                    // 这里只处理「引擎重开 / 会话被关」后的补挂。
                     self.guard.enforce(&key);
                 } else {
                     let exe = crate::firewall::exe_from_key(&key)

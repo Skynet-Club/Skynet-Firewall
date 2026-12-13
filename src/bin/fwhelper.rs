@@ -4,8 +4,10 @@
 //! 不监听端口、不写数据库、不联网。
 //!
 //! 用法：
-//!   fwhelper --once        打印一份快照就退出（排障用，不碰防火墙）
-//!   fwhelper --release     摘掉所有本程序加的防火墙规则（保留用户意图）
+//!   fwhelper --once        打印一份快照就退出（排障用，不碰 WFP）
+//!   fwhelper --release     清理 pid 文件（WFP 动态会话随进程退出自动摘除）
+//!   fwhelper --wfp-selftest [exe]
+//!                          管理员自检：给 exe 挂四条过滤器后立刻撤销
 //!   fwhelper               正常服务模式（由 Skynet-Firewall 拉起）
 
 use fwcore::ledger::{FlowBucket, Ledger, Record};
@@ -22,9 +24,31 @@ fn main() {
 
     if flag("--release") {
         match fwcore::firewall::release_all() {
-            Ok(()) => println!("已摘掉本程序添加的 Windows 防火墙规则（用户意图仍保留）"),
+            Ok(()) => {
+                println!("WFP 动态会话在进程退出时已自动摘除过滤器；用户意图仍保留在 rules.json")
+            }
             Err(e) => {
                 eprintln!("释放失败：{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if let Some(pos) = args.iter().position(|a| a == "--wfp-selftest") {
+        let exe = args
+            .get(pos + 1)
+            .cloned()
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .map(|p| p.display().to_string())
+            })
+            .unwrap_or_default();
+        match fwcore::firewall::selftest(&exe) {
+            Ok(()) => println!("WFP 自检通过：{exe} 的出站/入站过滤器已建立并立即撤销"),
+            Err(e) => {
+                eprintln!("WFP 自检失败：{e}");
                 std::process::exit(1);
             }
         }
