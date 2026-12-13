@@ -45,9 +45,6 @@ fn main() -> eframe::Result {
             .with_inner_size([1180.0, 720.0])
             .with_min_inner_size([980.0, 520.0])
             .with_title("天网哨兵 · Skynet.Club")
-            // app_id 要跟 .desktop 的 StartupWMClass 一致，
-            // 否则 Dock 里会认成两个不同的程序
-            .with_app_id("skynet-firewall")
             // 自己画标题栏：只有这样才能把外链图标放进标题那一行。
             // 代价是拖动、最小化/最大化/关闭都得自己实现（见 app::title_bar）。
             .with_decorations(false),
