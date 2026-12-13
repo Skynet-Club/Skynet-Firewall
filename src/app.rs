@@ -1714,12 +1714,11 @@ impl Sentinel {
                 // 图标手画，不引 SVG 管线：只有三个形状，为它加 resvg 会把二进制抬大一截。
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    let (label, icon, fg, fill, hint) = if app.blocked {
+                    let (label, icon, fg, hint) = if app.blocked {
                         (
                             "解除拦截",
                             ActionIcon::Check,
                             theme::DIM,
-                            theme::FIELD,
                             "解除拦截，恢复这个应用的网络",
                         )
                     } else {
@@ -1727,11 +1726,10 @@ impl Sentinel {
                             "拦截",
                             ActionIcon::Ban,
                             theme::DANGER,
-                            theme::DANGER.gamma_multiply(0.16),
                             "断掉这个应用的全部网络（出站+入站，可解除）",
                         )
                     };
-                    if action_button(ui, icon, label, fg, fill, hint) {
+                    if action_button(ui, icon, label, fg, hint) {
                         block_req = true;
                     }
 
@@ -1742,17 +1740,16 @@ impl Sentinel {
                         .as_ref()
                         .map(|(k, t)| k == &app.key && *t > std::time::Instant::now())
                         .unwrap_or(false);
-                    let (ktext, kfg, kfill) = if confirming {
-                        ("确认关闭", theme::TEXT, theme::DANGER.gamma_multiply(0.55))
+                    let (ktext, kfg) = if confirming {
+                        ("确认关闭", theme::DANGER)
                     } else {
-                        ("关闭进程", theme::WARN, theme::WARN.gamma_multiply(0.14))
+                        ("关闭进程", theme::WARN)
                     };
                     if action_button(
                         ui,
                         ActionIcon::Power,
                         ktext,
                         kfg,
-                        kfill,
                         "强制结束该应用的进程（不可撤销）",
                     ) {
                         kill_req = true;
@@ -2425,43 +2422,35 @@ fn paint_action_icon(p: &egui::Painter, r: Rect, icon: ActionIcon, color: Color3
 ///
 /// 不用 `Button` 是因为要把图标和文字当成一组固定间距排版：`Button` 的图文混排
 /// 会各自加 padding，两个按钮的图标位置对不齐。
-fn action_button(
-    ui: &mut Ui,
-    icon: ActionIcon,
-    label: &str,
-    fg: Color32,
-    fill: Color32,
-    hint: &str,
-) -> bool {
+fn action_button(ui: &mut Ui, icon: ActionIcon, label: &str, fg: Color32, hint: &str) -> bool {
     let font = FontId::proportional(11.5);
     let tw = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), fg)
         .size()
         .x;
-    const PAD: f32 = 11.0;
     const ICON: f32 = 14.0;
     const GAP: f32 = 7.0;
-    let (rect, resp) =
-        ui.allocate_exact_size(vec2(PAD + ICON + GAP + tw + PAD, 30.0), Sense::click());
-    let bg = if resp.hovered() {
-        mix_color(fill, Color32::WHITE, 0.07)
+    // 幽灵动作：没有底板、没有边框，只有图标 + 中文。
+    // 命中区仍然按整行给，鼠标/读屏不用去戳 14px 的小图标。
+    let (rect, resp) = ui.allocate_exact_size(vec2(ICON + GAP + tw, 22.0), Sense::click());
+    let color = if resp.hovered() {
+        mix_color(fg, Color32::WHITE, 0.22)
     } else {
-        fill
+        fg
     };
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(4), bg);
     let icon_rect = Rect::from_center_size(
-        pos2(rect.left() + PAD + ICON * 0.5, rect.center().y),
+        pos2(rect.left() + ICON * 0.5, rect.center().y),
         vec2(ICON, ICON),
     );
-    paint_action_icon(p, icon_rect, icon, fg);
+    paint_action_icon(p, icon_rect, icon, color);
     p.text(
-        pos2(rect.left() + PAD + ICON + GAP, rect.center().y),
+        pos2(rect.left() + ICON + GAP, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         font,
-        fg,
+        color,
     );
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
