@@ -689,11 +689,12 @@ impl Sentinel {
             .show(ui, |ui| self.table(ui));
         // 放在最后：这层拖拽把手要盖在内容之上才收得到边缘的按下
         self.resize_edges(ui);
-        // 灯在闪就按 60fps 重绘（不然脉冲会跳格），不闪时 4fps 足够，省电
+        // 灯在闪时 20fps 就够（380ms 的脉冲不会跳格）；不闪时 1fps——
+        // 数据本来就是一秒一帧，没必要时钟每秒醒四次。
         let ms = if self.up_blink.is_some() || self.down_blink.is_some() {
-            16
+            50
         } else {
-            250
+            1000
         };
         ctx.request_repaint_after(Duration::from_millis(ms));
     }
@@ -728,6 +729,9 @@ impl Sentinel {
                     }
                     let live: Vec<String> = snap.apps.iter().map(|a| a.key.clone()).collect();
                     self.conn_rings.retain(|k, _| live.contains(k));
+                    // 应用退出后，它的波形/排序冻结值也要清掉，否则长跑几天会攒一堆死 key。
+                    self.waves.retain(|k, _| live.contains(k));
+                    self.rate_order.retain(|k, _| live.contains(k));
                     got = true;
                 }
                 // helper 是管理员，它的成功/失败界面看不到，只能靠这条通道回传。

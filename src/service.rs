@@ -230,6 +230,8 @@ fn serve_client(pipe: HANDLE, backend: &mut WindowsBackend) {
     let mut notice = backend.take_note();
     let mut last = Snapshot::default();
     let mut buf: Vec<u8> = Vec::new();
+    // 复用序列化缓冲，避免每秒分配一整块 JSON。
+    let mut line: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut last_send = Instant::now() - Duration::from_secs(2);
 
     let mut ledger = Some(Ledger::new(crate::ledger::default_dir()));
@@ -274,7 +276,6 @@ fn serve_client(pipe: HANDLE, backend: &mut WindowsBackend) {
         if last_send.elapsed() >= Duration::from_millis(1000) {
             let mut snap = backend.snapshot(0);
             snap.ts = now_unix();
-            last = snap.clone();
 
             let deltas = crate::ledger::flow_deltas(&mut prev_totals, &snap.apps);
             if prev_totals.len() > 64 {
@@ -293,18 +294,20 @@ fn serve_client(pipe: HANDLE, backend: &mut WindowsBackend) {
             if let Some(n) = notice.take() {
                 snap.notice = Some(n);
             }
-            let mut line = match serde_json::to_vec(&snap) {
-                Ok(v) => v,
-                Err(_) => break,
-            };
+            line.clear();
+            if serde_json::to_writer(&mut line, &snap).is_err() {
+                break;
+            }
             line.push(b'\n');
             if !write_all(pipe, &line) {
                 break;
             }
+            // 命令处理要用上一帧；这里直接移动，不再深拷贝整份 Snapshot。
+            last = snap;
             last_send = Instant::now();
         }
 
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(100));
     }
 
     if let Some(l) = ledger.as_mut() {

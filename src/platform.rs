@@ -29,7 +29,7 @@ pub mod windows {
     use super::Backend;
     use crate::firewall::Guard;
     use crate::model::{AppNet, Conn, SecurityLevel, Snapshot};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::mem::size_of;
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::os::windows::ffi::OsStrExt;
@@ -68,7 +68,9 @@ pub mod windows {
     const AF_INET6: u32 = 23;
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
     /// 明细留全（阻断时要逐条断既有连接），界面只显示前 30 条。
-    const MAX_CONNS_PER_APP: usize = 500;
+    /// 快照里每个应用只保留前 40 条连接：界面只显示 30 条，阻断时再按 pid 重扫。
+    /// 以前是 500，每秒序列化几万个字符串，纯属浪费。
+    const MAX_CONNS_PER_APP: usize = 40;
 
     /// 一条 TCP 连接在两次采样之间的稳定身份。pid 会复用，所以把四元组也带上。
     #[derive(Clone, PartialEq, Eq, Hash)]
@@ -105,6 +107,11 @@ pub mod windows {
         /// 应用维度的累计字节（只增不减，界面行序靠它保持稳定）。
         totals: HashMap<String, (u64, u64)>,
         vendor_cache: HashMap<String, String>,
+        /// 已经调用过 SetPerTcpConnectionEStats 的连接。这个调用很贵，
+        /// 每条连接只做一次，之后每秒只 Get。
+        estats_enabled: HashSet<ConnKey>,
+        /// 当前进程所属账户，启动后不会变，只查一次。
+        me: Option<String>,
         guard: Guard,
     }
 
@@ -114,6 +121,8 @@ pub mod windows {
                 prev: None,
                 totals: HashMap::new(),
                 vendor_cache: HashMap::new(),
+                estats_enabled: HashSet::new(),
+                me: None,
                 guard: Guard::new(),
             }
         }
@@ -124,6 +133,8 @@ pub mod windows {
                 prev: None,
                 totals: HashMap::new(),
                 vendor_cache: HashMap::new(),
+                estats_enabled: HashSet::new(),
+                me: None,
                 guard: Guard::observer(),
             }
         }
@@ -189,8 +200,8 @@ pub mod windows {
         }
     }
 
-    fn estats_v4(row: &MIB_TCPROW_OWNER_PID) -> Option<(u64, u64)> {
-        let row_lh = MIB_TCPROW_LH {
+    fn row_lh_v4(row: &MIB_TCPROW_OWNER_PID) -> MIB_TCPROW_LH {
+        MIB_TCPROW_LH {
             Anonymous: MIB_TCPROW_LH_0 {
                 dwState: row.dwState,
             },
@@ -198,7 +209,11 @@ pub mod windows {
             dwLocalPort: row.dwLocalPort,
             dwRemoteAddr: row.dwRemoteAddr,
             dwRemotePort: row.dwRemotePort,
-        };
+        }
+    }
+
+    fn enable_estats_v4(row: &MIB_TCPROW_OWNER_PID) -> bool {
+        let row_lh = row_lh_v4(row);
         let rw = TCP_ESTATS_DATA_RW_v0 {
             EnableCollection: true,
         };
@@ -208,11 +223,11 @@ pub mod windows {
                 size_of::<TCP_ESTATS_DATA_RW_v0>(),
             )
         };
-        let set_ret =
-            unsafe { SetPerTcpConnectionEStats(&row_lh, TcpConnectionEstatsData, rw_buf, 0, 0) };
-        if set_ret != 0 {
-            return None;
-        }
+        unsafe { SetPerTcpConnectionEStats(&row_lh, TcpConnectionEstatsData, rw_buf, 0, 0) == 0 }
+    }
+
+    fn read_estats_v4(row: &MIB_TCPROW_OWNER_PID) -> Option<(u64, u64)> {
+        let row_lh = row_lh_v4(row);
         let mut data = TCP_ESTATS_DATA_ROD_v0::default();
         let buf = unsafe {
             std::slice::from_raw_parts_mut(
@@ -235,8 +250,8 @@ pub mod windows {
         (ret == 0).then_some((data.DataBytesOut, data.DataBytesIn))
     }
 
-    fn estats_v6(row: &MIB_TCP6ROW_OWNER_PID) -> Option<(u64, u64)> {
-        let row6 = MIB_TCP6ROW {
+    fn row_lh_v6(row: &MIB_TCP6ROW_OWNER_PID) -> MIB_TCP6ROW {
+        MIB_TCP6ROW {
             State: MIB_TCP_STATE(row.dwState as i32),
             LocalAddr: IN6_ADDR {
                 u: IN6_ADDR_0 {
@@ -252,7 +267,11 @@ pub mod windows {
             },
             dwRemoteScopeId: row.dwRemoteScopeId,
             dwRemotePort: row.dwRemotePort,
-        };
+        }
+    }
+
+    fn enable_estats_v6(row: &MIB_TCP6ROW_OWNER_PID) -> bool {
+        let row6 = row_lh_v6(row);
         let rw = TCP_ESTATS_DATA_RW_v0 {
             EnableCollection: true,
         };
@@ -262,11 +281,11 @@ pub mod windows {
                 size_of::<TCP_ESTATS_DATA_RW_v0>(),
             )
         };
-        let set_ret =
-            unsafe { SetPerTcp6ConnectionEStats(&row6, TcpConnectionEstatsData, rw_buf, 0, 0) };
-        if set_ret != 0 {
-            return None;
-        }
+        unsafe { SetPerTcp6ConnectionEStats(&row6, TcpConnectionEstatsData, rw_buf, 0, 0) == 0 }
+    }
+
+    fn read_estats_v6(row: &MIB_TCP6ROW_OWNER_PID) -> Option<(u64, u64)> {
+        let row6 = row_lh_v6(row);
         let mut data = TCP_ESTATS_DATA_ROD_v0::default();
         let buf = unsafe {
             std::slice::from_raw_parts_mut(
@@ -801,6 +820,57 @@ pub mod windows {
         (h.0 as isize) > 32
     }
 
+    /// 按 pid 重扫当前 TCP 连接，只给「点阻断」这一刻用。
+    /// 快照里的 conn_list 被截到 40 条，不能拿它去断旧连接。
+    fn collect_conns_for_pids(pids: &[i32]) -> Vec<Conn> {
+        let want: HashSet<u32> = pids.iter().filter(|p| **p > 0).map(|p| *p as u32).collect();
+        if want.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for row in tcp_table_v4() {
+            if !want.contains(&row.dwOwningPid) {
+                continue;
+            }
+            let (state, listen) = tcp_state(row.dwState);
+            if listen {
+                continue;
+            }
+            let remote = ipv4(row.dwRemoteAddr);
+            let rport = port(row.dwRemotePort);
+            out.push(Conn {
+                proto: "tcp".into(),
+                local_addr: ipv4(row.dwLocalAddr),
+                local_port: port(row.dwLocalPort),
+                peer: peer(&remote, rport),
+                state: state.into(),
+                listen: false,
+                ..Default::default()
+            });
+        }
+        for row in tcp_table_v6() {
+            if !want.contains(&row.dwOwningPid) {
+                continue;
+            }
+            let (state, listen) = tcp_state(row.dwState);
+            if listen {
+                continue;
+            }
+            let remote = ipv6(row.ucRemoteAddr);
+            let rport = port(row.dwRemotePort);
+            out.push(Conn {
+                proto: "tcp".into(),
+                local_addr: ipv6(row.ucLocalAddr),
+                local_port: port(row.dwLocalPort),
+                peer: peer(&remote, rport),
+                state: state.into(),
+                listen: false,
+                ..Default::default()
+            });
+        }
+        out
+    }
+
     impl Backend for WindowsBackend {
         fn snapshot(&mut self, _my_uid: u32) -> Snapshot {
             let now = Instant::now();
@@ -817,9 +887,6 @@ pub mod windows {
                 let local = ipv4(row.dwLocalAddr);
                 let remote = ipv4(row.dwRemoteAddr);
                 let (state, listen) = tcp_state(row.dwState);
-                let bytes = estats_v4(&row);
-                let sent = bytes.map(|(s, _)| s).unwrap_or(0);
-                let recv = bytes.map(|(_, r)| r).unwrap_or(0);
                 let key = ConnKey {
                     pid: row.dwOwningPid,
                     local: local.clone(),
@@ -827,6 +894,20 @@ pub mod windows {
                     remote: remote.clone(),
                     remote_port: port(row.dwRemotePort),
                 };
+                let bytes = if state == "ESTAB" && !listen {
+                    if !self.estats_enabled.contains(&key) && enable_estats_v4(&row) {
+                        self.estats_enabled.insert(key.clone());
+                    }
+                    if self.estats_enabled.contains(&key) {
+                        read_estats_v4(&row)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let sent = bytes.map(|(s, _)| s).unwrap_or(0);
+                let recv = bytes.map(|(_, r)| r).unwrap_or(0);
                 let prev_bytes = prev_map.and_then(|m| m.get(&key));
                 let (up_bps, down_bps) = match prev_bytes {
                     Some((ps, pr)) if dt > 0.0 => (
@@ -866,9 +947,6 @@ pub mod windows {
                 let local = ipv6(row.ucLocalAddr);
                 let remote = ipv6(row.ucRemoteAddr);
                 let (state, listen) = tcp_state(row.dwState);
-                let bytes = estats_v6(&row);
-                let sent = bytes.map(|(s, _)| s).unwrap_or(0);
-                let recv = bytes.map(|(_, r)| r).unwrap_or(0);
                 let key = ConnKey {
                     pid: row.dwOwningPid,
                     local: local.clone(),
@@ -876,6 +954,20 @@ pub mod windows {
                     remote: remote.clone(),
                     remote_port: port(row.dwRemotePort),
                 };
+                let bytes = if state == "ESTAB" && !listen {
+                    if !self.estats_enabled.contains(&key) && enable_estats_v6(&row) {
+                        self.estats_enabled.insert(key.clone());
+                    }
+                    if self.estats_enabled.contains(&key) {
+                        read_estats_v6(&row)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let sent = bytes.map(|(s, _)| s).unwrap_or(0);
+                let recv = bytes.map(|(_, r)| r).unwrap_or(0);
                 let prev_bytes = prev_map.and_then(|m| m.get(&key));
                 let (up_bps, down_bps) = match prev_bytes {
                     Some((ps, pr)) if dt > 0.0 => (
@@ -910,6 +1002,9 @@ pub mod windows {
                     delta_down,
                 });
             }
+
+            // 连接关闭后把「已启用 ESTATS」的记录丢掉，否则这张表只增不减。
+            self.estats_enabled.retain(|k| new_prev.contains_key(k));
 
             for row in udp_table_v4() {
                 obs.push(ObsConn {
@@ -950,7 +1045,10 @@ pub mod windows {
             }
 
             let table = process_table();
-            let me = user_of(std::process::id());
+            if self.me.is_none() {
+                self.me = Some(user_of(std::process::id()));
+            }
+            let me = self.me.clone().unwrap_or_default();
             let mut exe_cache: HashMap<u32, String> = HashMap::new();
             let mut user_cache: HashMap<u32, String> = HashMap::new();
             let mut session_cache: HashMap<u32, String> = HashMap::new();
@@ -1067,6 +1165,17 @@ pub mod windows {
                 }
             }
 
+            // 长期运行别让累计表和厂商缓存无限长。超过阈值才清，
+            // 正常桌面几百个 key 根本到不了这里。
+            if self.totals.len() > 256 {
+                let live: HashSet<&str> = apps.iter().map(|a| a.key.as_str()).collect();
+                self.totals.retain(|k, _| live.contains(k.as_str()));
+            }
+            if self.vendor_cache.len() > 1024 {
+                let live: HashSet<&str> = apps.iter().map(|a| a.exe.as_str()).collect();
+                self.vendor_cache.retain(|k, _| live.contains(k.as_str()));
+            }
+
             // 排序键只用只增不减的累计流量，避免每秒按瞬时带宽重排、行乱跳。
             apps.sort_by(|a, b| {
                 (b.total_up + b.total_down)
@@ -1097,7 +1206,10 @@ pub mod windows {
             // 顺序不能反：先上规则挡新连接，再断既有的。反过来的话，
             // 断开的一瞬间应用重连会成功，用户会看到「点了阻断还在传」。
             self.guard.block(key, pids)?;
-            crate::firewall::kill_established(conns);
+            // 快照里的 conn_list 只留 40 条，断旧连接必须按 pid 重扫。
+            let _ = conns;
+            let all = collect_conns_for_pids(pids);
+            crate::firewall::kill_established(&all);
             Ok(())
         }
 

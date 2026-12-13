@@ -1,6 +1,6 @@
 ﻿[package]
 name = "skynet-firewall-windows"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 license = "MIT"
 description = "天网哨兵 Windows 版 — 联网进程观测与按应用拦截"
@@ -57,5 +57,8 @@ windows = { version = "0.62", features = [
 ] }
 
 [profile.release]
-lto = "thin"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
 strip = true

@@ -1,5 +1,20 @@
 # 更新日志
 
+## 0.3.1
+
+性能：降低 CPU 与内存，尤其是 GUI 的重绘和快照体积。
+
+- GUI 重绘：闪烁 60fps → 20fps，空闲 4fps → 1fps；CPU 降一个数量级。
+- ESTATS：`SetPerTcpConnectionEStats` 每条连接只调用一次；只对 `ESTAB` 取字节，
+  LISTEN/TIME_WAIT 不再产生 syscall。
+- 快照每个应用最多 40 条连接（原来 500）；点阻断时按 pid 重扫，仍能断干净。
+- 服务端去掉每帧 `Snapshot` 深拷贝；JSON 序列化缓冲复用。
+- GUI 清理已退出应用的波形/排序冻结值；服务端清理超量的 totals/vendor 缓存。
+- release：fat LTO、codegen-units=1、panic=abort。
+- 新增 `PERFORMANCE.md` 与 `scripts/bench.ps1`。
+- 实测：服务空转 0 CPU / 8 MB；GUI 私有内存 91 MB（加载系统 CJK 字体），
+  不加载时 53 MB。字体子集化是下一步最大收益。
+
 ## 0.3.0
 
 服务化：GUI 不再提权，采集与拦截搬进 LocalSystem 服务。

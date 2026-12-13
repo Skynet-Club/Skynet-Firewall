@@ -9,7 +9,7 @@
 - 一键阻断：按 **exe 路径** 断掉这个应用，不影响同终端里的其他程序
 - 阻断规则持久化：关掉界面、重启机器后规则还在，应用一出现就自动拦住
 
-> 版本：0.3.0。观测与按应用阻断（WFP）可用，GUI 不再提权；
+> 版本：0.3.1。观测与按应用阻断（WFP）可用，GUI 不再提权；
 > 自动入站端口防护（Linux 版的三档安全级别）还没做。
 
 ---
@@ -103,7 +103,12 @@ Windows 实现直接用 Win32：
 ```powershell
 cargo test
 cargo build --release
+
+# 量服务/GUI 的 CPU 与内存（非管理员即可，WFP 不会生效）
+.\scripts\bench.ps1 -Seconds 8
 ```
+
+性能数据与优化建议见 `PERFORMANCE.md`。
 
 产物：
 

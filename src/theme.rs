@@ -86,7 +86,9 @@ pub fn install(ctx: &Context) {
 
 fn install_fonts(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
-    for path in CJK_CANDIDATES {
+    // QA/压测：FWMON_NO_CJK=1 跳过系统 CJK 字体，用来量字体占多少内存。
+    let skip_cjk = std::env::var("FWMON_NO_CJK").ok().as_deref() == Some("1");
+    for path in CJK_CANDIDATES.iter().filter(|_| !skip_cjk) {
         let Ok(bytes) = std::fs::read(path) else {
             continue;
         };
