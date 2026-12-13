@@ -1184,27 +1184,39 @@ impl Sentinel {
             )
             .show(ui, |ui| {
                 // 敏感端口是真实监听数据，但只作为筛选条件，不再当成一个孤立的红色提示。
-                let mut risky: Vec<(u16, &'static str)> = self
-                    .snap
-                    .apps
-                    .iter()
-                    .flat_map(|a| {
-                        a.listen_ports
-                            .iter()
-                            .filter_map(|p| crate::risk::high_risk_label(*p).map(|l| (*p, l)))
-                    })
-                    .collect();
+                // 计数口径：在当前搜索/「有流量」/「他人」过滤之后，数「应用行」，
+                // 不数端口——一个 System 进程同时监听 139 + 445，只会在列表里出现一行。
+                let q_now = self.query.trim().to_lowercase();
+                let mut risky: Vec<(u16, &'static str)> = Vec::new();
+                let mut sensitive_apps = 0usize;
+                for a in &self.snap.apps {
+                    if !matches_filter(a, &q_now, self.only_active, self.only_others) {
+                        continue;
+                    }
+                    let mut hit = false;
+                    for p in &a.listen_ports {
+                        if let Some(label) = crate::risk::high_risk_label(*p) {
+                            risky.push((*p, label));
+                            hit = true;
+                        }
+                    }
+                    if hit {
+                        sensitive_apps += 1;
+                    }
+                }
                 risky.sort_by_key(|(p, _)| *p);
                 risky.dedup_by_key(|(p, _)| *p);
-                // 没有敏感端口时，筛选条件自动失效，避免列表被一个看不见的开关清空。
-                if risky.is_empty() {
+                // 没有敏感应用时，筛选条件自动失效，避免列表被一个看不见的开关清空。
+                if sensitive_apps == 0 {
                     self.only_sensitive = false;
                 }
-                let risky_hint = if risky.is_empty() {
+                let risky_hint = if sensitive_apps == 0 {
                     String::new()
                 } else {
                     format!(
-                        "本机正在监听（不代表外网可达，入站是否放行取决于防火墙）：\n{}",
+                        "本机 {} 个应用正在监听 {} 个敏感端口（不代表外网可达，入站是否放行取决于防火墙）：\n{}",
+                        sensitive_apps,
+                        risky.len(),
                         risky
                             .iter()
                             .map(|(p, l)| format!("{p} · {l}"))
@@ -1230,8 +1242,8 @@ impl Sentinel {
                     // 三个筛子：有流量、只看别人用户的、只看敏感端口的
                     filter_chip(ui, "有流量", &mut self.only_active);
                     filter_chip(ui, "他人", &mut self.only_others);
-                    if !risky.is_empty() {
-                        let label = format!("敏感端口 {}", risky.len());
+                    if sensitive_apps > 0 {
+                        let label = format!("敏感应用 {}", sensitive_apps);
                         filter_chip_hint(ui, &label, &mut self.only_sensitive, Some(&risky_hint));
                     }
 
