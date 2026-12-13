@@ -1467,45 +1467,42 @@ impl Sentinel {
                         .map(|(k, t)| k == &app.key && *t > std::time::Instant::now())
                         .unwrap_or(false);
                     row_resp.context_menu(|ui| {
-                        ui.set_min_width(190.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 11.0;
-                            let (label, icon, fg, hint) = if app.blocked {
-                                (
-                                    "解除拦截",
-                                    ActionIcon::Check,
-                                    theme::DIM,
-                                    "解除拦截，恢复这个应用的网络",
-                                )
-                            } else {
-                                (
-                                    "拦截",
-                                    ActionIcon::Ban,
-                                    theme::DANGER,
-                                    "断掉这个应用的全部网络（出站+入站，可解除）",
-                                )
-                            };
-                            if action_button(ui, icon, label, fg, hint) {
-                                ctx_block = Some(app.key.clone());
-                                ui.close();
-                            }
-                            action_divider(ui);
-                            let (ktext, kfg) = if confirming {
-                                ("确认关闭", theme::DANGER)
-                            } else {
-                                ("关闭进程", theme::WARN)
-                            };
-                            if action_button(
-                                ui,
-                                ActionIcon::Power,
-                                ktext,
-                                kfg,
-                                "强制结束该应用的进程（不可撤销）",
-                            ) {
-                                ctx_kill = Some(app.key.clone());
-                                ui.close();
-                            }
-                        });
+                        ui.set_min_width(150.0);
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        let (label, icon, fg, hint) = if app.blocked {
+                            (
+                                "解除拦截",
+                                ActionIcon::Check,
+                                theme::DIM,
+                                "解除拦截，恢复这个应用的网络",
+                            )
+                        } else {
+                            (
+                                "拦截",
+                                ActionIcon::Ban,
+                                theme::DANGER,
+                                "断掉这个应用的全部网络（出站+入站，可解除）",
+                            )
+                        };
+                        if action_button(ui, icon, label, fg, hint) {
+                            ctx_block = Some(app.key.clone());
+                            ui.close();
+                        }
+                        let (ktext, kfg) = if confirming {
+                            ("确认关闭", theme::DANGER)
+                        } else {
+                            ("关闭进程", theme::WARN)
+                        };
+                        if action_button(
+                            ui,
+                            ActionIcon::Power,
+                            ktext,
+                            kfg,
+                            "强制结束该应用的进程（不可撤销）",
+                        ) {
+                            ctx_kill = Some(app.key.clone());
+                            ui.close();
+                        }
                     });
 
                     // 列表行不弹 tooltip：右侧详情卡已经承担完整信息，
