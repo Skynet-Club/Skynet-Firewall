@@ -1488,6 +1488,8 @@ impl Sentinel {
                             ctx_block = Some(app.key.clone());
                             ui.close();
                         }
+                        // 上下两项之间用一条横向分割线分组。
+                        ui.separator();
                         let (ktext, kfg) = if confirming {
                             ("确认关闭", theme::DANGER)
                         } else {
