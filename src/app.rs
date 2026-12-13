@@ -1267,9 +1267,14 @@ impl Sentinel {
             self.notice = Some(("已经在管理员权限下运行".into(), theme::OK));
             return;
         }
+        // 新实例启动后会立刻抢单实例锁。必须先把锁交出去，否则它会以为
+        // 旧实例还在、叫一声就退出，最后两个都没了。
+        crate::tray::release_single_instance();
         if crate::platform::windows::relaunch_elevated() {
             self.quit_from_tray(ctx);
         } else {
+            // UAC 被取消：还在运行，把锁抢回来。
+            let _ = crate::tray::claim_single_instance();
             self.notice = Some(("提权被取消".into(), theme::DANGER));
         }
     }

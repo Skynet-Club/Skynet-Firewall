@@ -149,13 +149,19 @@ mod windows {
     /// 这一帧有没有收到第二个实例的唤醒。
     pub fn take_wake() -> bool {
         use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
-        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        use windows_sys::Win32::System::Threading::{ResetEvent, WaitForSingleObject};
 
         let ev = WAKE_EVENT.lock().ok().and_then(|g| *g);
         match ev {
             Some(h) => {
                 let signaled = unsafe { WaitForSingleObject(h as _, 0) };
-                signaled == WAIT_OBJECT_0
+                if signaled == WAIT_OBJECT_0 {
+                    // 不复位的话事件一直有信号，每一帧都会把窗口抢到前台。
+                    unsafe { ResetEvent(h as _) };
+                    true
+                } else {
+                    false
+                }
             }
             None => false,
         }

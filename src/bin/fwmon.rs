@@ -18,21 +18,24 @@ fn main() -> eframe::Result {
         }
     }
 
+    // 先抢单实例锁，再考虑提权：第二次双击时应该叫回已有窗口，
+    // 而不是先弹一次 UAC。
+    if !fwcore::tray::claim_single_instance() {
+        eprintln!("天网哨兵已在运行，已唤回它的窗口");
+        return Ok(());
+    }
+
     // 观测速率（ESTATS）和防火墙规则都需要管理员权限。双击启动时先自己提权一次：
-    // 成功则退出当前实例，新实例随后接管；用户取消 UAC 时继续以未提权身份运行
-    // （只看连接、无速率、不能拦截）。
+    // 成功则交出单实例锁并退出，新实例随后接管；用户取消 UAC 时继续以未提权身份
+    // 运行（只看连接、无速率、不能拦截）。
     {
         use fwcore::platform::windows;
         // FWMON_NO_ELEVATE=1 给开发和截图用：跳过 UAC，只看连接、不拦截。
         let no_elevate = std::env::var("FWMON_NO_ELEVATE").ok().as_deref() == Some("1");
         if !no_elevate && !windows::is_elevated() && windows::relaunch_elevated() {
+            fwcore::tray::release_single_instance();
             return Ok(());
         }
-    }
-
-    if !fwcore::tray::claim_single_instance() {
-        eprintln!("天网哨兵已在运行，已唤回它的窗口");
-        return Ok(());
     }
 
     let options = eframe::NativeOptions {
