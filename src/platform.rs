@@ -1,0 +1,1084 @@
+//! Windows 平台后端。
+//!
+//! 观测：`GetExtendedTcpTable` / `GetExtendedUdpTable`（自带 pid）+
+//! `GetPerTcpConnectionEStats` 取每条 TCP 连接的累计字节，两次采样差分。
+//!
+//! 阻断不在这里：`Backend::block` 委托给 `crate::firewall::Guard`，
+//! 由 helper 用 Windows 防火墙的 `program=` 规则实现（第一版），
+//! 后续可替换成 WFP `FwpmFilterAdd` 的 app-id 过滤，界面无需改动。
+
+use crate::model::{Conn, SecurityLevel, Snapshot};
+
+pub trait Backend {
+    fn snapshot(&mut self, my_uid: u32) -> Snapshot;
+    fn is_privileged(&self) -> bool;
+    fn block(&mut self, key: &str, pids: &[i32], conns: &[Conn]) -> Result<(), String>;
+    fn unblock(&mut self, key: &str) -> Result<(), String>;
+    fn release(&mut self) -> Result<(), String>;
+    fn set_security_level(&mut self, level: SecurityLevel) -> Result<(), String>;
+    fn security_level(&self) -> SecurityLevel;
+    fn counters(&self) -> (u64, u64);
+}
+pub mod windows {
+    //! Windows 观测后端：连接清单 + 进程路径 + 每条 TCP 连接的累计字节。
+    //!
+    //! - 连接清单来自 `GetExtendedTcpTable` / `GetExtendedUdpTable`，自带 pid；
+    //! - pid → 可执行路径走 Toolhelp32 快照 + `QueryFullProcessImageNameW`；
+    //! - TCP 字节速率用 `GetPerTcpConnectionEStats`（IPv4 与 IPv6 各一路）两次采样差分；
+    //! - 阻断委托给 `crate::firewall::Guard`（Windows 防火墙 `program=` 规则）。
+
+    use super::Backend;
+    use crate::firewall::Guard;
+    use crate::model::{AppNet, Conn, SecurityLevel, Snapshot};
+    use std::collections::HashMap;
+    use std::mem::size_of;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::os::windows::ffi::OsStrExt;
+    use std::time::Instant;
+
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, GetExtendedUdpTable, GetPerTcp6ConnectionEStats,
+        GetPerTcpConnectionEStats, SetPerTcp6ConnectionEStats, SetPerTcpConnectionEStats,
+        TCP_ESTATS_DATA_ROD_v0, TCP_ESTATS_DATA_RW_v0, TcpConnectionEstatsData, MIB_TCP6ROW,
+        MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_LH, MIB_TCPROW_LH_0,
+        MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_TCP_STATE, MIB_UDP6ROW_OWNER_PID,
+        MIB_UDP6TABLE_OWNER_PID, MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID,
+        TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+    };
+    use windows::Win32::Networking::WinSock::{IN6_ADDR, IN6_ADDR_0};
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    const AF_INET: u32 = 2;
+    const AF_INET6: u32 = 23;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    /// 明细留全（阻断时要逐条断既有连接），界面只显示前 30 条。
+    const MAX_CONNS_PER_APP: usize = 500;
+
+    /// 一条 TCP 连接在两次采样之间的稳定身份。pid 会复用，所以把四元组也带上。
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    struct ConnKey {
+        pid: u32,
+        local: String,
+        local_port: u16,
+        remote: String,
+        remote_port: u16,
+    }
+
+    struct ObsConn {
+        pid: u32,
+        proto: &'static str,
+        local: String,
+        local_port: u16,
+        remote: String,
+        remote_port: u16,
+        state: String,
+        listen: bool,
+        sent: u64,
+        recv: u64,
+        up_bps: f64,
+        down_bps: f64,
+        delta_up: u64,
+        delta_down: u64,
+    }
+
+    type EstatsSample = (Instant, HashMap<ConnKey, (u64, u64)>);
+
+    pub struct WindowsBackend {
+        /// 上一轮 ESTATS 采样：时间点 + 每条连接的累计字节。
+        prev: Option<EstatsSample>,
+        /// 应用维度的累计字节（只增不减，界面行序靠它保持稳定）。
+        totals: HashMap<String, (u64, u64)>,
+        vendor_cache: HashMap<String, String>,
+        guard: Guard,
+    }
+
+    impl WindowsBackend {
+        pub fn new() -> Self {
+            Self {
+                prev: None,
+                totals: HashMap::new(),
+                vendor_cache: HashMap::new(),
+                guard: Guard::new(),
+            }
+        }
+
+        /// `--once` / 排障用：只读观测，不接管防火墙、不清理别人的规则。
+        pub fn new_observer() -> Self {
+            Self {
+                prev: None,
+                totals: HashMap::new(),
+                vendor_cache: HashMap::new(),
+                guard: Guard::observer(),
+            }
+        }
+
+        /// 启动阶段的问题（没提权、pid 文件冲突），由 helper 塞进第一帧。
+        pub fn take_note(&mut self) -> Option<String> {
+            self.guard.take_note()
+        }
+    }
+
+    /// 给关闭进程用：核对 pid 现在跑的还是不是我们要关的那个 exe（pid 会复用）。
+    pub fn process_exe(pid: u32) -> Option<String> {
+        full_exe(pid)
+    }
+
+    impl Default for WindowsBackend {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    fn ipv4(addr: u32) -> String {
+        // MIB 表里 IPv4 地址按网络字节序存进 DWORD，`to_le_bytes` 还原成内存里的 octets。
+        Ipv4Addr::from(addr.to_le_bytes()).to_string()
+    }
+
+    fn ipv6(addr: [u8; 16]) -> String {
+        Ipv6Addr::from(addr).to_string()
+    }
+
+    fn port(raw: u32) -> u16 {
+        // 端口也是网络字节序，只取低 16 位再按大端解释。
+        u16::from_be(raw as u16)
+    }
+
+    fn tcp_state(code: u32) -> (&'static str, bool) {
+        match code {
+            2 => ("LISTEN", true),
+            3 => ("SYN-SENT", false),
+            4 => ("SYN-RECV", false),
+            5 => ("ESTAB", false),
+            6 => ("FIN-WAIT-1", false),
+            7 => ("FIN-WAIT-2", false),
+            8 => ("CLOSE-WAIT", false),
+            9 => ("CLOSING", false),
+            10 => ("LAST-ACK", false),
+            11 => ("TIME-WAIT", false),
+            12 => ("DELETE-TCB", false),
+            _ => ("CLOSED", false),
+        }
+    }
+
+    fn wide(buf: &[u16]) -> String {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end])
+    }
+
+    fn peer(addr: &str, port: u16) -> String {
+        if port == 0 {
+            format!("{addr}:*")
+        } else {
+            format!("{addr}:{port}")
+        }
+    }
+
+    fn estats_v4(row: &MIB_TCPROW_OWNER_PID) -> Option<(u64, u64)> {
+        let row_lh = MIB_TCPROW_LH {
+            Anonymous: MIB_TCPROW_LH_0 {
+                dwState: row.dwState,
+            },
+            dwLocalAddr: row.dwLocalAddr,
+            dwLocalPort: row.dwLocalPort,
+            dwRemoteAddr: row.dwRemoteAddr,
+            dwRemotePort: row.dwRemotePort,
+        };
+        let rw = TCP_ESTATS_DATA_RW_v0 {
+            EnableCollection: true,
+        };
+        let rw_buf = unsafe {
+            std::slice::from_raw_parts(
+                &rw as *const TCP_ESTATS_DATA_RW_v0 as *const u8,
+                size_of::<TCP_ESTATS_DATA_RW_v0>(),
+            )
+        };
+        let set_ret =
+            unsafe { SetPerTcpConnectionEStats(&row_lh, TcpConnectionEstatsData, rw_buf, 0, 0) };
+        if set_ret != 0 {
+            return None;
+        }
+        let mut data = TCP_ESTATS_DATA_ROD_v0::default();
+        let buf = unsafe {
+            std::slice::from_raw_parts_mut(
+                &mut data as *mut TCP_ESTATS_DATA_ROD_v0 as *mut u8,
+                size_of::<TCP_ESTATS_DATA_ROD_v0>(),
+            )
+        };
+        let ret = unsafe {
+            GetPerTcpConnectionEStats(
+                &row_lh,
+                TcpConnectionEstatsData,
+                None,
+                0,
+                None,
+                0,
+                Some(buf),
+                0,
+            )
+        };
+        (ret == 0).then_some((data.DataBytesOut, data.DataBytesIn))
+    }
+
+    fn estats_v6(row: &MIB_TCP6ROW_OWNER_PID) -> Option<(u64, u64)> {
+        let row6 = MIB_TCP6ROW {
+            State: MIB_TCP_STATE(row.dwState as i32),
+            LocalAddr: IN6_ADDR {
+                u: IN6_ADDR_0 {
+                    Byte: row.ucLocalAddr,
+                },
+            },
+            dwLocalScopeId: row.dwLocalScopeId,
+            dwLocalPort: row.dwLocalPort,
+            RemoteAddr: IN6_ADDR {
+                u: IN6_ADDR_0 {
+                    Byte: row.ucRemoteAddr,
+                },
+            },
+            dwRemoteScopeId: row.dwRemoteScopeId,
+            dwRemotePort: row.dwRemotePort,
+        };
+        let rw = TCP_ESTATS_DATA_RW_v0 {
+            EnableCollection: true,
+        };
+        let rw_buf = unsafe {
+            std::slice::from_raw_parts(
+                &rw as *const TCP_ESTATS_DATA_RW_v0 as *const u8,
+                size_of::<TCP_ESTATS_DATA_RW_v0>(),
+            )
+        };
+        let set_ret =
+            unsafe { SetPerTcp6ConnectionEStats(&row6, TcpConnectionEstatsData, rw_buf, 0, 0) };
+        if set_ret != 0 {
+            return None;
+        }
+        let mut data = TCP_ESTATS_DATA_ROD_v0::default();
+        let buf = unsafe {
+            std::slice::from_raw_parts_mut(
+                &mut data as *mut TCP_ESTATS_DATA_ROD_v0 as *mut u8,
+                size_of::<TCP_ESTATS_DATA_ROD_v0>(),
+            )
+        };
+        let ret = unsafe {
+            GetPerTcp6ConnectionEStats(
+                &row6,
+                TcpConnectionEstatsData,
+                None,
+                0,
+                None,
+                0,
+                Some(buf),
+                0,
+            )
+        };
+        (ret == 0).then_some((data.DataBytesOut, data.DataBytesIn))
+    }
+
+    fn tcp_table_v4() -> Vec<MIB_TCPROW_OWNER_PID> {
+        let mut buf: Vec<u8> = Vec::new();
+        for _ in 0..4 {
+            let mut size = buf.len() as u32;
+            let ptr = if buf.is_empty() {
+                None
+            } else {
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void)
+            };
+            let ret = unsafe {
+                GetExtendedTcpTable(ptr, &mut size, false, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0)
+            };
+            if ret == 0 {
+                if buf.is_empty() {
+                    return Vec::new();
+                }
+                unsafe {
+                    let table = buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID;
+                    let n = (*table).dwNumEntries as usize;
+                    if n == 0 {
+                        return Vec::new();
+                    }
+                    return std::slice::from_raw_parts((*table).table.as_ptr(), n).to_vec();
+                }
+            }
+            if ret != ERROR_INSUFFICIENT_BUFFER {
+                return Vec::new();
+            }
+            buf.resize(size as usize, 0);
+        }
+        Vec::new()
+    }
+
+    fn tcp_table_v6() -> Vec<MIB_TCP6ROW_OWNER_PID> {
+        let mut buf: Vec<u8> = Vec::new();
+        for _ in 0..4 {
+            let mut size = buf.len() as u32;
+            let ptr = if buf.is_empty() {
+                None
+            } else {
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void)
+            };
+            let ret = unsafe {
+                GetExtendedTcpTable(ptr, &mut size, false, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0)
+            };
+            if ret == 0 {
+                if buf.is_empty() {
+                    return Vec::new();
+                }
+                unsafe {
+                    let table = buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID;
+                    let n = (*table).dwNumEntries as usize;
+                    if n == 0 {
+                        return Vec::new();
+                    }
+                    return std::slice::from_raw_parts((*table).table.as_ptr(), n).to_vec();
+                }
+            }
+            if ret != ERROR_INSUFFICIENT_BUFFER {
+                return Vec::new();
+            }
+            buf.resize(size as usize, 0);
+        }
+        Vec::new()
+    }
+
+    fn udp_table_v4() -> Vec<MIB_UDPROW_OWNER_PID> {
+        let mut buf: Vec<u8> = Vec::new();
+        for _ in 0..4 {
+            let mut size = buf.len() as u32;
+            let ptr = if buf.is_empty() {
+                None
+            } else {
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void)
+            };
+            let ret = unsafe {
+                GetExtendedUdpTable(ptr, &mut size, false, AF_INET, UDP_TABLE_OWNER_PID, 0)
+            };
+            if ret == 0 {
+                if buf.is_empty() {
+                    return Vec::new();
+                }
+                unsafe {
+                    let table = buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID;
+                    let n = (*table).dwNumEntries as usize;
+                    if n == 0 {
+                        return Vec::new();
+                    }
+                    return std::slice::from_raw_parts((*table).table.as_ptr(), n).to_vec();
+                }
+            }
+            if ret != ERROR_INSUFFICIENT_BUFFER {
+                return Vec::new();
+            }
+            buf.resize(size as usize, 0);
+        }
+        Vec::new()
+    }
+
+    fn udp_table_v6() -> Vec<MIB_UDP6ROW_OWNER_PID> {
+        let mut buf: Vec<u8> = Vec::new();
+        for _ in 0..4 {
+            let mut size = buf.len() as u32;
+            let ptr = if buf.is_empty() {
+                None
+            } else {
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void)
+            };
+            let ret = unsafe {
+                GetExtendedUdpTable(ptr, &mut size, false, AF_INET6, UDP_TABLE_OWNER_PID, 0)
+            };
+            if ret == 0 {
+                if buf.is_empty() {
+                    return Vec::new();
+                }
+                unsafe {
+                    let table = buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID;
+                    let n = (*table).dwNumEntries as usize;
+                    if n == 0 {
+                        return Vec::new();
+                    }
+                    return std::slice::from_raw_parts((*table).table.as_ptr(), n).to_vec();
+                }
+            }
+            if ret != ERROR_INSUFFICIENT_BUFFER {
+                return Vec::new();
+            }
+            buf.resize(size as usize, 0);
+        }
+        Vec::new()
+    }
+
+    struct ProcInfo {
+        name: String,
+        parent: u32,
+    }
+
+    fn process_table() -> HashMap<u32, ProcInfo> {
+        let mut out = HashMap::new();
+        let snap = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
+            Ok(h) => h,
+            Err(_) => return out,
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut ok = unsafe { Process32FirstW(snap, &mut entry).is_ok() };
+        while ok {
+            out.insert(
+                entry.th32ProcessID,
+                ProcInfo {
+                    name: wide(&entry.szExeFile),
+                    parent: entry.th32ParentProcessID,
+                },
+            );
+            ok = unsafe { Process32NextW(snap, &mut entry).is_ok() };
+        }
+        unsafe {
+            let _ = CloseHandle(snap);
+        }
+        out
+    }
+
+    /// 进程所属的 Windows 账户，格式 `DOMAIN\user`。拿不到（受保护进程）就是空串。
+    fn user_of(pid: u32) -> String {
+        use windows::core::PWSTR;
+        use windows::Win32::Security::{
+            GetTokenInformation, LookupAccountSidW, TokenUser, SID_NAME_USE, TOKEN_QUERY,
+            TOKEN_USER,
+        };
+        use windows::Win32::System::Threading::{
+            OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        let process = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+            Ok(h) => h,
+            Err(_) => return String::new(),
+        };
+        let mut token = HANDLE::default();
+        let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) };
+        let _ = unsafe { CloseHandle(process) };
+        if opened.is_err() {
+            return String::new();
+        }
+
+        let mut len = 0u32;
+        let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut len) };
+        if len == 0 {
+            let _ = unsafe { CloseHandle(token) };
+            return String::new();
+        }
+        let mut buf = vec![0u8; len as usize];
+        let got = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                len,
+                &mut len,
+            )
+        };
+        let _ = unsafe { CloseHandle(token) };
+        if got.is_err() {
+            return String::new();
+        }
+
+        let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+        let mut name = [0u16; 256];
+        let mut name_len = name.len() as u32;
+        let mut domain = [0u16; 256];
+        let mut domain_len = domain.len() as u32;
+        let mut kind = SID_NAME_USE(0);
+        let ok = unsafe {
+            LookupAccountSidW(
+                None,
+                user.User.Sid,
+                Some(PWSTR(name.as_mut_ptr())),
+                &mut name_len,
+                Some(PWSTR(domain.as_mut_ptr())),
+                &mut domain_len,
+                &mut kind,
+            )
+        };
+        if ok.is_err() {
+            return String::new();
+        }
+        let name = String::from_utf16_lossy(&name[..name_len as usize]);
+        let domain = String::from_utf16_lossy(&domain[..domain_len as usize]);
+        if domain.is_empty() {
+            name
+        } else {
+            format!("{domain}\\{name}")
+        }
+    }
+
+    /// 「谁在动手」：父链上第一个既不是 shell、也不是系统常驻的进程。
+    /// 找不到就返回空串，界面不显示这一行，不编一个假来源。
+    fn session_of(pid: u32, table: &HashMap<u32, ProcInfo>, app_name: &str) -> String {
+        const SHELLS: &[&str] = &[
+            "cmd.exe",
+            "powershell.exe",
+            "pwsh.exe",
+            "windowsterminal.exe",
+            "conhost.exe",
+            "bash.exe",
+            "wsl.exe",
+            "explorer.exe",
+        ];
+        const SYSTEM: &[&str] = &[
+            "system",
+            "smss.exe",
+            "csrss.exe",
+            "wininit.exe",
+            "winlogon.exe",
+            "services.exe",
+            "lsass.exe",
+            "svchost.exe",
+        ];
+
+        let mut cur = pid;
+        for _ in 0..16 {
+            let Some(info) = table.get(&cur) else {
+                return String::new();
+            };
+            let parent = info.parent;
+            if parent == 0 || parent == cur {
+                return String::new();
+            }
+            let Some(p) = table.get(&parent) else {
+                return String::new();
+            };
+            let lower = p.name.to_ascii_lowercase();
+            if !p.name.is_empty()
+                && lower != app_name.to_ascii_lowercase()
+                && !SHELLS.contains(&lower.as_str())
+                && !SYSTEM.contains(&lower.as_str())
+            {
+                return p.name.clone();
+            }
+            cur = parent;
+        }
+        String::new()
+    }
+
+    fn full_exe(pid: u32) -> Option<String> {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
+        let mut buf = vec![0u16; 32768];
+        let mut len = buf.len() as u32;
+        let ret = unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+        };
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        ret.ok()?;
+        if len == 0 {
+            None
+        } else {
+            Some(String::from_utf16_lossy(&buf[..len as usize]))
+        }
+    }
+
+    fn display_name(exe: &str) -> String {
+        exe.rsplit('\\')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("未知应用")
+            .to_string()
+    }
+
+    fn wide_z(s: &str) -> Vec<u16> {
+        let mut v: Vec<u16> = s.encode_utf16().collect();
+        v.push(0);
+        v
+    }
+
+    fn company_name(exe: &str) -> Option<String> {
+        let path = wide_z(exe);
+        let mut handle = 0u32;
+        let size = unsafe { GetFileVersionInfoSizeW(PCWSTR(path.as_ptr()), Some(&mut handle)) };
+        if size == 0 {
+            return None;
+        }
+        let mut buf: Vec<u8> = vec![0; size as usize];
+        unsafe {
+            GetFileVersionInfoW(
+                PCWSTR(path.as_ptr()),
+                Some(handle),
+                size,
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+            )
+            .ok()?
+        };
+        let trans_key = wide_z("\\VarFileInfo\\Translation");
+        let mut trans_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut trans_len = 0u32;
+        let ok = unsafe {
+            VerQueryValueW(
+                buf.as_ptr() as *const core::ffi::c_void,
+                PCWSTR(trans_key.as_ptr()),
+                &mut trans_ptr,
+                &mut trans_len,
+            )
+            .as_bool()
+        };
+        if !ok || trans_ptr.is_null() || trans_len < 4 {
+            return None;
+        }
+        let t = unsafe { *(trans_ptr as *const u16) };
+        let cp = unsafe { *(trans_ptr as *const u16).add(1) };
+        let key = format!("\\StringFileInfo\\{t:04x}{cp:04x}\\CompanyName");
+        let key_z = wide_z(&key);
+        let mut val_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut val_len = 0u32;
+        let ok = unsafe {
+            VerQueryValueW(
+                buf.as_ptr() as *const core::ffi::c_void,
+                PCWSTR(key_z.as_ptr()),
+                &mut val_ptr,
+                &mut val_len,
+            )
+            .as_bool()
+        };
+        if !ok || val_ptr.is_null() || val_len <= 1 {
+            return None;
+        }
+        let n = (val_len as usize / 2).saturating_sub(1);
+        let s = unsafe { std::slice::from_raw_parts(val_ptr as *const u16, n) };
+        let name = String::from_utf16_lossy(s).trim().to_string();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    }
+
+    fn vendor_of(exe: &str) -> String {
+        let base = exe.rsplit('\\').next().unwrap_or(exe).to_ascii_lowercase();
+        const KNOWN: &[(&str, &str)] = &[
+            ("chrome.exe", "Google"),
+            ("msedge.exe", "Microsoft"),
+            ("firefox.exe", "Mozilla"),
+            ("iexplore.exe", "Microsoft"),
+            ("weixin.exe", "腾讯"),
+            ("wechat.exe", "腾讯"),
+            ("qq.exe", "腾讯"),
+            ("qqmusic.exe", "腾讯"),
+            ("feishu.exe", "字节跳动"),
+            ("lark.exe", "字节跳动"),
+            ("dingtalk.exe", "阿里巴巴"),
+            ("cloudmusic.exe", "网易"),
+            ("spotify.exe", "Spotify"),
+            ("steam.exe", "Valve"),
+            ("code.exe", "Microsoft"),
+            ("cursor.exe", "Anysphere"),
+            ("obsidian.exe", "Obsidian"),
+            ("notepad.exe", "Microsoft"),
+            ("explorer.exe", "Microsoft"),
+            ("svchost.exe", "Microsoft"),
+            ("system", "Microsoft"),
+            ("powershell.exe", "Microsoft"),
+            ("cmd.exe", "Microsoft"),
+        ];
+        if let Some((_, vendor)) = KNOWN.iter().find(|(k, _)| *k == base) {
+            return (*vendor).to_string();
+        }
+        company_name(exe).unwrap_or_else(|| "未知".into())
+    }
+
+    pub fn is_elevated() -> bool {
+        unsafe {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+                return false;
+            }
+            let mut elevation = TOKEN_ELEVATION::default();
+            let mut len = size_of::<TOKEN_ELEVATION>() as u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                Some(&mut elevation as *mut TOKEN_ELEVATION as *mut core::ffi::c_void),
+                len,
+                &mut len,
+            );
+            let _ = CloseHandle(token);
+            ok.is_ok() && elevation.TokenIsElevated != 0
+        }
+    }
+
+    pub fn relaunch_elevated() -> bool {
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(_) => return false,
+        };
+        let mut path: Vec<u16> = exe.as_os_str().encode_wide().collect();
+        path.push(0);
+        let h = unsafe {
+            ShellExecuteW(
+                None,
+                windows::core::w!("runas"),
+                PCWSTR(path.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        (h.0 as isize) > 32
+    }
+
+    impl Backend for WindowsBackend {
+        fn snapshot(&mut self, _my_uid: u32) -> Snapshot {
+            let now = Instant::now();
+            let dt = self
+                .prev
+                .as_ref()
+                .map(|(t, _)| now.duration_since(*t).as_secs_f64())
+                .unwrap_or(0.0);
+            let prev_map = self.prev.as_ref().map(|(_, m)| m);
+            let mut new_prev: HashMap<ConnKey, (u64, u64)> = HashMap::new();
+            let mut obs: Vec<ObsConn> = Vec::new();
+
+            for row in tcp_table_v4() {
+                let local = ipv4(row.dwLocalAddr);
+                let remote = ipv4(row.dwRemoteAddr);
+                let (state, listen) = tcp_state(row.dwState);
+                let bytes = estats_v4(&row);
+                let sent = bytes.map(|(s, _)| s).unwrap_or(0);
+                let recv = bytes.map(|(_, r)| r).unwrap_or(0);
+                let key = ConnKey {
+                    pid: row.dwOwningPid,
+                    local: local.clone(),
+                    local_port: port(row.dwLocalPort),
+                    remote: remote.clone(),
+                    remote_port: port(row.dwRemotePort),
+                };
+                let prev_bytes = prev_map.and_then(|m| m.get(&key));
+                let (up_bps, down_bps) = match prev_bytes {
+                    Some((ps, pr)) if dt > 0.0 => (
+                        sent.saturating_sub(*ps) as f64 / dt,
+                        recv.saturating_sub(*pr) as f64 / dt,
+                    ),
+                    _ => (0.0, 0.0),
+                };
+                let delta_up = match prev_bytes {
+                    Some(&(ps, _)) => sent.saturating_sub(ps),
+                    None => sent,
+                };
+                let delta_down = match prev_bytes {
+                    Some(&(_, pr)) => recv.saturating_sub(pr),
+                    None => recv,
+                };
+                new_prev.insert(key, (sent, recv));
+                obs.push(ObsConn {
+                    pid: row.dwOwningPid,
+                    proto: "tcp",
+                    local: local.clone(),
+                    local_port: port(row.dwLocalPort),
+                    remote,
+                    remote_port: port(row.dwRemotePort),
+                    state: state.to_string(),
+                    listen,
+                    sent,
+                    recv,
+                    up_bps,
+                    down_bps,
+                    delta_up,
+                    delta_down,
+                });
+            }
+
+            for row in tcp_table_v6() {
+                let local = ipv6(row.ucLocalAddr);
+                let remote = ipv6(row.ucRemoteAddr);
+                let (state, listen) = tcp_state(row.dwState);
+                let bytes = estats_v6(&row);
+                let sent = bytes.map(|(s, _)| s).unwrap_or(0);
+                let recv = bytes.map(|(_, r)| r).unwrap_or(0);
+                let key = ConnKey {
+                    pid: row.dwOwningPid,
+                    local: local.clone(),
+                    local_port: port(row.dwLocalPort),
+                    remote: remote.clone(),
+                    remote_port: port(row.dwRemotePort),
+                };
+                let prev_bytes = prev_map.and_then(|m| m.get(&key));
+                let (up_bps, down_bps) = match prev_bytes {
+                    Some((ps, pr)) if dt > 0.0 => (
+                        sent.saturating_sub(*ps) as f64 / dt,
+                        recv.saturating_sub(*pr) as f64 / dt,
+                    ),
+                    _ => (0.0, 0.0),
+                };
+                let delta_up = match prev_bytes {
+                    Some(&(ps, _)) => sent.saturating_sub(ps),
+                    None => sent,
+                };
+                let delta_down = match prev_bytes {
+                    Some(&(_, pr)) => recv.saturating_sub(pr),
+                    None => recv,
+                };
+                new_prev.insert(key, (sent, recv));
+                obs.push(ObsConn {
+                    pid: row.dwOwningPid,
+                    proto: "tcp",
+                    local: local.clone(),
+                    local_port: port(row.dwLocalPort),
+                    remote,
+                    remote_port: port(row.dwRemotePort),
+                    state: state.to_string(),
+                    listen,
+                    sent,
+                    recv,
+                    up_bps,
+                    down_bps,
+                    delta_up,
+                    delta_down,
+                });
+            }
+
+            for row in udp_table_v4() {
+                obs.push(ObsConn {
+                    pid: row.dwOwningPid,
+                    proto: "udp",
+                    local: ipv4(row.dwLocalAddr),
+                    local_port: port(row.dwLocalPort),
+                    remote: "0.0.0.0".to_string(),
+                    remote_port: 0,
+                    state: "UNCONN".to_string(),
+                    listen: false,
+                    sent: 0,
+                    recv: 0,
+                    up_bps: 0.0,
+                    down_bps: 0.0,
+                    delta_up: 0,
+                    delta_down: 0,
+                });
+            }
+
+            for row in udp_table_v6() {
+                obs.push(ObsConn {
+                    pid: row.dwOwningPid,
+                    proto: "udp",
+                    local: ipv6(row.ucLocalAddr),
+                    local_port: port(row.dwLocalPort),
+                    remote: "::".to_string(),
+                    remote_port: 0,
+                    state: "UNCONN".to_string(),
+                    listen: false,
+                    sent: 0,
+                    recv: 0,
+                    up_bps: 0.0,
+                    down_bps: 0.0,
+                    delta_up: 0,
+                    delta_down: 0,
+                });
+            }
+
+            let table = process_table();
+            let me = user_of(std::process::id());
+            let mut exe_cache: HashMap<u32, String> = HashMap::new();
+            let mut user_cache: HashMap<u32, String> = HashMap::new();
+            let mut session_cache: HashMap<u32, String> = HashMap::new();
+            let mut apps: HashMap<String, AppNet> = HashMap::new();
+
+            for c in &obs {
+                let exe = match exe_cache.get(&c.pid) {
+                    Some(e) => e.clone(),
+                    None => {
+                        let e = full_exe(c.pid).unwrap_or_else(|| {
+                            table
+                                .get(&c.pid)
+                                .map(|p| p.name.clone())
+                                .unwrap_or_else(|| format!("pid {}", c.pid))
+                        });
+                        exe_cache.insert(c.pid, e.clone());
+                        e
+                    }
+                };
+                let name = display_name(&exe);
+                let user = user_cache
+                    .entry(c.pid)
+                    .or_insert_with(|| user_of(c.pid))
+                    .clone();
+                let session = session_cache
+                    .entry(c.pid)
+                    .or_insert_with(|| session_of(c.pid, &table, &name))
+                    .clone();
+                let key = format!("{exe}#0");
+                let totals = self.totals.entry(key.clone()).or_insert((0, 0));
+                totals.0 = totals.0.saturating_add(c.delta_up);
+                totals.1 = totals.1.saturating_add(c.delta_down);
+                let vendor = self
+                    .vendor_cache
+                    .entry(exe.clone())
+                    .or_insert_with(|| vendor_of(&exe))
+                    .clone();
+
+                let entry = apps.entry(key.clone()).or_insert_with(|| AppNet {
+                    key: key.clone(),
+                    name,
+                    exe: exe.clone(),
+                    vendor,
+                    uid: 0,
+                    user: user.clone(),
+                    mine: !me.is_empty() && user.eq_ignore_ascii_case(&me),
+                    session: session.clone(),
+                    ..Default::default()
+                });
+                entry.conns += 1;
+                entry.up_bps += c.up_bps;
+                entry.down_bps += c.down_bps;
+                if c.listen && c.local_port > 0 {
+                    entry.listen_ports.push(c.local_port);
+                }
+                entry.pids.push(c.pid as i32);
+                if entry.conn_list.len() < MAX_CONNS_PER_APP {
+                    entry.conn_list.push(Conn {
+                        proto: c.proto.to_string(),
+                        local_addr: c.local.clone(),
+                        local_port: c.local_port,
+                        peer: peer(&c.remote, c.remote_port),
+                        state: c.state.clone(),
+                        listen: c.listen,
+                        up_bps: c.up_bps,
+                        down_bps: c.down_bps,
+                        sent: c.sent,
+                        recv: c.recv,
+                        domain: String::new(),
+                    });
+                }
+            }
+
+            let mut apps: Vec<AppNet> = apps.into_values().collect();
+            for app in &mut apps {
+                if let Some((up, down)) = self.totals.get(&app.key) {
+                    app.total_up = *up;
+                    app.total_down = *down;
+                }
+                app.listen_ports.sort_unstable();
+                app.listen_ports.dedup();
+                app.pids.sort_unstable();
+                app.pids.dedup();
+            }
+
+            // 用户点过拦截的应用：在跑就标 blocked；没在跑补一行占位，
+            // 否则规则在磁盘上、界面上却看不到，也就没地方解除。
+            for key in self.guard.rule_keys() {
+                if let Some(a) = apps.iter_mut().find(|a| a.key == key) {
+                    a.blocked = true;
+                    // Windows 防火墙规则按路径生效，进程重启不需要重新绑定；
+                    // 这里只处理「规则被外部删掉」的补挂。
+                    self.guard.enforce(&key);
+                } else {
+                    let exe = crate::firewall::exe_from_key(&key)
+                        .unwrap_or_default()
+                        .to_string();
+                    let name = exe
+                        .rsplit('\\')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("未知应用")
+                        .to_string();
+                    apps.push(AppNet {
+                        key: key.clone(),
+                        name,
+                        exe,
+                        vendor: "应用未运行".to_string(),
+                        uid: 0,
+                        user: String::new(),
+                        blocked: true,
+                        ..Default::default()
+                    });
+                }
+            }
+
+            // 排序键只用只增不减的累计流量，避免每秒按瞬时带宽重排、行乱跳。
+            apps.sort_by(|a, b| {
+                (b.total_up + b.total_down)
+                    .cmp(&(a.total_up + a.total_down))
+                    .then(a.name.cmp(&b.name))
+            });
+
+            self.prev = Some((now, new_prev));
+
+            Snapshot {
+                ts: crate::model::now_unix(),
+                privileged: self.is_privileged(),
+                apps,
+                error: None,
+                notice: None,
+                security_level: SecurityLevel::Low,
+                high_risk_guard: false,
+                rule_count: self.guard.rule_count(),
+                ..Default::default()
+            }
+        }
+
+        fn is_privileged(&self) -> bool {
+            is_elevated()
+        }
+
+        fn block(&mut self, key: &str, pids: &[i32], conns: &[Conn]) -> Result<(), String> {
+            // 顺序不能反：先上规则挡新连接，再断既有的。反过来的话，
+            // 断开的一瞬间应用重连会成功，用户会看到「点了阻断还在传」。
+            self.guard.block(key, pids)?;
+            crate::firewall::kill_established(conns);
+            Ok(())
+        }
+
+        fn unblock(&mut self, key: &str) -> Result<(), String> {
+            self.guard.unblock(key)
+        }
+
+        fn release(&mut self) -> Result<(), String> {
+            self.guard.release()
+        }
+
+        fn set_security_level(&mut self, _level: SecurityLevel) -> Result<(), String> {
+            Err("Windows 第一版不做入站端口防护（需要 WFP 才能正确排除回环）".into())
+        }
+
+        fn security_level(&self) -> SecurityLevel {
+            SecurityLevel::Low
+        }
+
+        fn counters(&self) -> (u64, u64) {
+            self.guard.counters()
+        }
+    }
+}
+
+pub fn backend() -> impl Backend {
+    windows::WindowsBackend::new()
+}
+
+/// 用系统默认浏览器打开网址。失败不报错、不阻塞界面。
+pub fn open_url(url: &str) {
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+}
+
+/// Windows 没有 uid；应用键统一是 `exe#0`。
+pub fn current_uid() -> u32 {
+    0
+}

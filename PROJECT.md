@@ -1,0 +1,47 @@
+# 天网哨兵 / Windows 版
+
+- 仓库目录：`skynet-firewall-for-Windows`
+- 当前版本：0.1.0
+- 起点：从 `D:\skynet\skynet-firewall`（Linux 版 1.0.76 / Windows M1 演示分支）剥离
+- 构建目标：`x86_64-pc-windows-msvc`
+
+## 这是什么
+
+纯 Windows 的联网进程观测与按应用阻断工具。GUI `Skynet-Firewall.exe` +
+管理员采集器 `fwhelper.exe`，两者走 NDJSON 协议。
+
+## 技术栈
+
+Rust 2021；eframe/egui 0.36（glow）；Win32
+（`GetExtendedTcpTable`、`GetPerTcpConnectionEStats`、Toolhelp、token/SID、
+`SetTcpEntry`）；Windows 防火墙 `netsh advfirewall`；tray-icon。
+
+## 代码入口
+
+- `src/bin/fwmon.rs`: GUI，二进制名 `Skynet-Firewall`
+- `src/bin/fwhelper.rs`: 采集 + 拦截
+- `src/platform.rs`: Win32 观测后端
+- `src/firewall.rs`: 防火墙规则、持久化、断旧连接
+- `src/app.rs`: 界面
+- `src/model.rs` / `src/ledger.rs`: 协议与账本
+
+## 构建与测试
+
+```powershell
+cargo test
+cargo build --release
+cargo clippy --all-targets -- -D warnings
+```
+
+## 与 Linux 版的关系
+
+Linux 版保留在原仓库；这里不包含 `/proc`、eBPF、cgroup、nftables、ksni、
+polkit 相关代码。两边的数据协议（`Snapshot` / `Cmd`）保持一致，方便以后抽成
+共享 crate。
+
+## 当前状态
+
+- 观测：连接、进程路径、用户、会话、TCP 字节速率可用
+- 阻断：Windows 防火墙按 exe 路径的出入站规则 + IPv4 旧连接清理
+- 未实现：WFP、服务化、域名归因、ETW 短连接、入站端口防护
+- 详细限制见 `README.md`

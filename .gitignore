@@ -1,0 +1,7 @@
+/target
+/dist
+*.pdb
+*.ilk
+*.zip
+.DS_Store
+Thumbs.db
