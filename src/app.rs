@@ -1713,7 +1713,9 @@ impl Sentinel {
                 // 两个动作并排：拦截（可逆）/ 解除，关闭进程（不可逆，要点两次）。
                 // 图标手画，不引 SVG 管线：只有三个形状，为它加 resvg 会把二进制抬大一截。
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                    // 两个动作之间留一点气口，并用一条竖线分组；
+                    // 间距由 item_spacing 同时作用在竖线两侧。
+                    ui.spacing_mut().item_spacing.x = 11.0;
                     let (label, icon, fg, hint) = if app.blocked {
                         (
                             "解除拦截",
@@ -1732,6 +1734,12 @@ impl Sentinel {
                     if action_button(ui, icon, label, fg, hint) {
                         block_req = true;
                     }
+
+                    ui.label(
+                        RichText::new("|")
+                            .size(11.5)
+                            .color(theme::FAINT.gamma_multiply(0.45)),
+                    );
 
                     // 关闭进程：第一次点变成「确认关闭」，3 秒内再点才真发信号。
                     // 杀进程不可逆，值一步误触的代价比多点一次大得多。
