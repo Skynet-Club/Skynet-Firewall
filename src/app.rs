@@ -1295,15 +1295,6 @@ impl Sentinel {
                             .truncate(),
                         );
                     }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.label(
-                            RichText::new("Windows · 按应用阻断")
-                                .size(10.5)
-                                .color(theme::FAINT),
-                        );
-                    });
                 });
             });
     }
@@ -1445,30 +1436,8 @@ impl Sentinel {
                             format!("{} · {} · {}", app.name, app.vendor, app.user),
                         )
                     });
-                    // 列宽必然截断（长应用名、长厂商、路径），悬停给出完整信息，
-                    // 不然那些省略号后面是什么就永远看不到
-                    let extra = format!(
-                        "{}{}",
-                        if app.session.is_empty() {
-                            String::new()
-                        } else {
-                            format!("\n会话：{}", app.session)
-                        },
-                        if app.domains.is_empty() {
-                            String::new()
-                        } else {
-                            format!("\n域名：{}", app.domains.join("、"))
-                        }
-                    );
-                    row_resp.on_hover_text(format!(
-                        "{}\n{}\n{}\n{} 个进程 · {} 条连接{}",
-                        app.name,
-                        app.vendor,
-                        short_exe(&app.exe),
-                        app.pids.len(),
-                        app.conns,
-                        extra
-                    ));
+                    // 列表行不弹 tooltip：右侧详情卡已经承担完整信息，
+                    // 悬停弹窗会挡住相邻行、打断扫视。
                     if was_clicked {
                         clicked_row = Some(app.key.clone());
                     }
