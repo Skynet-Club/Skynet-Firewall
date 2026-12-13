@@ -490,11 +490,8 @@ impl Sentinel {
         let mut drag_pending = false;
         let mut moved_to: Option<egui::Pos2> = None;
         egui::CentralPanel::no_frame()
-            .frame(
-                Frame::NONE
-                    .fill(crate::mini::MINI_BG)
-                    .stroke(Stroke::new(1.0, crate::mini::MINI_BORDER)),
-            )
+            // 火柴盒不要外框：整块就是内容，深色底直接贴到窗口边。
+            .frame(Frame::NONE.fill(crate::mini::MINI_BG))
             .show(ui, |ui| {
                 let full = ui.max_rect();
                 let rect = full.shrink(9.0);
