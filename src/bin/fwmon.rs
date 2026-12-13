@@ -1,4 +1,4 @@
-//! fwmon — 天网哨兵的主界面。以用户身份运行，采集与拦截交给 fwhelper。
+//! fwmon — 天网哨兵的主界面。普通用户身份运行，通过命名管道连接 SYSTEM 服务。
 
 use fwcore::app::Sentinel;
 
@@ -18,24 +18,10 @@ fn main() -> eframe::Result {
         }
     }
 
-    // 先抢单实例锁，再考虑提权：第二次双击时应该叫回已有窗口，
-    // 而不是先弹一次 UAC。
+    // 第二次双击叫回已有窗口，不再弹 UAC：GUI 永远不提权。
     if !fwcore::tray::claim_single_instance() {
         eprintln!("天网哨兵已在运行，已唤回它的窗口");
         return Ok(());
-    }
-
-    // 观测速率（ESTATS）和防火墙规则都需要管理员权限。双击启动时先自己提权一次：
-    // 成功则交出单实例锁并退出，新实例随后接管；用户取消 UAC 时继续以未提权身份
-    // 运行（只看连接、无速率、不能拦截）。
-    {
-        use fwcore::platform::windows;
-        // FWMON_NO_ELEVATE=1 给开发和截图用：跳过 UAC，只看连接、不拦截。
-        let no_elevate = std::env::var("FWMON_NO_ELEVATE").ok().as_deref() == Some("1");
-        if !no_elevate && !windows::is_elevated() && windows::relaunch_elevated() {
-            fwcore::tray::release_single_instance();
-            return Ok(());
-        }
     }
 
     let options = eframe::NativeOptions {
@@ -107,7 +93,7 @@ fn ledger_cli() -> Option<i32> {
                 fwcore::ledger::fmt_time(since),
                 fwcore::ledger::fmt_time(now)
             );
-            println!("（采集器要跑满一分钟才会落第一行；也可以先确认 fwhelper 在运行）");
+            println!("（服务要跑满一分钟才会落第一行；也可以先确认 fwservice 在运行）");
             return Some(0);
         }
         println!(

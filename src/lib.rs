@@ -5,18 +5,20 @@
 //! nftables 代码不在这个仓库里。
 //!
 //! 两个二进制：
-//! - `Skynet-Firewall`：界面，普通用户身份启动，需要管理员时自己提权；
-//! - `fwhelper`：采集 + 拦截，随界面以管理员身份启动，走 NDJSON 协议。
+//! - `Skynet-Firewall`：界面，普通用户身份，通过命名管道连接服务；
+//! - `fwservice`：LocalSystem 服务（采集 + WFP 拦截），也是 install/uninstall 工具。
 
 #[cfg(not(target_os = "windows"))]
 compile_error!("skynet-firewall-for-Windows 只支持 Windows；Linux 版请用 skynet-firewall。");
 
 pub mod app;
+pub mod client;
 pub mod firewall;
 pub mod ledger;
 pub mod mini;
 pub mod model;
 pub mod platform;
 pub mod risk;
+pub mod service;
 pub mod theme;
 pub mod tray;

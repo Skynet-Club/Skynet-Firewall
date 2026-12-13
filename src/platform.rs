@@ -128,7 +128,7 @@ pub mod windows {
             }
         }
 
-        /// 启动阶段的问题（没提权、pid 文件冲突），由 helper 塞进第一帧。
+        /// 启动阶段的问题（没提权、pid 文件冲突），由服务塞进第一帧。
         pub fn take_note(&mut self) -> Option<String> {
             self.guard.take_note()
         }
@@ -704,6 +704,63 @@ pub mod windows {
         company_name(exe).unwrap_or_else(|| "未知".into())
     }
 
+    /// 当前进程是不是 LocalSystem。服务以 SYSTEM 跑，`TokenElevation` 不一定可靠。
+    pub fn is_local_system() -> bool {
+        use windows::Win32::Security::{
+            CreateWellKnownSid, EqualSid, GetTokenInformation, TokenUser, WinLocalSystemSid, PSID,
+            TOKEN_QUERY, TOKEN_USER,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        unsafe {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+                return false;
+            }
+            let mut len = 0u32;
+            let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
+            if len == 0 {
+                let _ = CloseHandle(token);
+                return false;
+            }
+            let mut buf = vec![0u8; len as usize];
+            let got = GetTokenInformation(
+                token,
+                TokenUser,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                len,
+                &mut len,
+            );
+            let _ = CloseHandle(token);
+            if got.is_err() {
+                return false;
+            }
+            let user = &*(buf.as_ptr() as *const TOKEN_USER);
+            let mut sid = [0u8; 68];
+            let mut sid_len = sid.len() as u32;
+            if CreateWellKnownSid(
+                WinLocalSystemSid,
+                None,
+                Some(PSID(sid.as_mut_ptr() as *mut core::ffi::c_void)),
+                &mut sid_len,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            EqualSid(
+                user.User.Sid,
+                PSID(sid.as_mut_ptr() as *mut core::ffi::c_void),
+            )
+            .is_ok()
+        }
+    }
+
+    /// 能改 WFP 的身份：管理员，或 LocalSystem 服务。
+    pub fn is_privileged() -> bool {
+        is_elevated() || is_local_system()
+    }
+
     pub fn is_elevated() -> bool {
         unsafe {
             let mut token = HANDLE::default();
@@ -1033,7 +1090,7 @@ pub mod windows {
         }
 
         fn is_privileged(&self) -> bool {
-            is_elevated()
+            is_privileged()
         }
 
         fn block(&mut self, key: &str, pids: &[i32], conns: &[Conn]) -> Result<(), String> {

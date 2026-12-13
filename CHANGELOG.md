@@ -1,5 +1,18 @@
 # 更新日志
 
+## 0.3.0
+
+服务化：GUI 不再提权，采集与拦截搬进 LocalSystem 服务。
+
+- 新增 `fwservice.exe`：SCM 服务宿主 + install / upgrade / uninstall / start / stop / query。
+- 服务注册为自启动，开机后按 `rules.json` 恢复 WFP 过滤器。
+- GUI 通过命名管道 `\\.\pipe\skynet-firewall` 连接服务，协议仍是 NDJSON。
+- GUI 启动不再弹 UAC；关掉 GUI 后服务继续跑，拦截规则保持生效。
+- 管道 ACL：SYSTEM / Administrators 全权，Authenticated Users 读写。
+- `fwhelper` 合并进 `fwservice`（`--once` / `--release` / `--wfp-selftest`）。
+- 修复单实例唤醒事件不复位导致每帧抢焦点的问题。
+- 版本 0.3.0；58 项测试通过，clippy 干净。
+
 ## 0.2.0
 
 把按应用阻断从 Windows 防火墙 `netsh` 规则换成 **WFP**。

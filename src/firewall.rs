@@ -44,7 +44,7 @@ pub fn rules_file() -> PathBuf {
 }
 
 fn pid_file() -> PathBuf {
-    data_dir().join("helper.pid")
+    data_dir().join("service.pid")
 }
 
 /// 应用键 → exe 路径。键的格式是 `exe#0`，Windows 版 uid 恒为 0。
@@ -119,12 +119,12 @@ pub struct Guard {
     engine: Option<HANDLE>,
     /// 当前会话里每个应用挂着的过滤器 id。
     applied: BTreeMap<String, Vec<u64>>,
-    /// 启动阶段的问题（没提权、规则恢复失败），由 helper 塞进第一帧 notice。
+    /// 启动阶段的问题（没提权、规则恢复失败），由服务塞进第一帧 notice。
     startup_note: Option<String>,
 }
 
 impl Guard {
-    /// 只观测、不碰 WFP 的实例（`fwhelper --once` 用）。
+    /// 只观测、不碰 WFP 的实例（`fwservice --once` 用）。
     pub fn observer() -> Self {
         Self {
             rules: BTreeSet::new(),
@@ -136,7 +136,7 @@ impl Guard {
 
     pub fn new() -> Self {
         // 没提权就不要碰 ProgramData：否则会把证据目录建在用户可改的位置。
-        if !crate::platform::windows::is_elevated() {
+        if !crate::platform::windows::is_privileged() {
             return Self {
                 rules: read_rules(),
                 engine: None,
@@ -154,10 +154,10 @@ impl Guard {
                     rules: read_rules(),
                     engine: None,
                     applied: BTreeMap::new(),
-                    startup_note: Some("已有一个 fwhelper 在运行，本次不接管防火墙".to_string()),
+                    startup_note: Some("已有一个 fwservice 在运行，本次不接管防火墙".to_string()),
                 };
             }
-            Err(e) => Some(format!("写 helper.pid 失败：{e}")),
+            Err(e) => Some(format!("写 service.pid 失败：{e}")),
         };
 
         let rules = read_rules();
@@ -207,7 +207,7 @@ impl Guard {
 
     /// 添加意图并立刻落到 WFP。失败时意图仍保留（下次启动继续尝试）。
     pub fn block(&mut self, key: &str, _pids: &[i32]) -> Result<(), String> {
-        if !crate::platform::windows::is_elevated() {
+        if !crate::platform::windows::is_privileged() {
             return Err("需要管理员权限才能改 WFP".to_string());
         }
         if !exe_from_key(key).map(absolute_exe).unwrap_or(false) {
@@ -231,7 +231,7 @@ impl Guard {
     }
 
     pub fn unblock(&mut self, key: &str) -> Result<(), String> {
-        if !crate::platform::windows::is_elevated() {
+        if !crate::platform::windows::is_privileged() {
             return Err("需要管理员权限才能改 WFP".to_string());
         }
         self.rules.remove(key);
@@ -252,7 +252,7 @@ impl Guard {
             return;
         }
         if self.engine.is_none() {
-            if crate::platform::windows::is_elevated() && self.open_engine().is_ok() {
+            if crate::platform::windows::is_privileged() && self.open_engine().is_ok() {
                 self.apply_all();
             }
             return;
@@ -541,7 +541,7 @@ pub fn release_pid_file() {
     }
 }
 
-/// 运维入口：`fwhelper --release`。
+/// 运维入口：`fwservice --release`。
 ///
 /// WFP 是 dynamic 会话，进程退出时过滤器已经由内核摘掉；这里只做 pid 文件清理。
 pub fn release_all() -> Result<(), String> {
@@ -552,7 +552,7 @@ pub fn release_all() -> Result<(), String> {
 /// 运维自检：在 dynamic 会话里给一个真实 exe 挂上四条过滤器，立刻关闭会话。
 /// 不写 rules.json，不影响用户设置。
 pub fn selftest(exe: &str) -> Result<(), String> {
-    if !crate::platform::windows::is_elevated() {
+    if !crate::platform::windows::is_privileged() {
         return Err("需要管理员权限".to_string());
     }
     if !absolute_exe(exe) {

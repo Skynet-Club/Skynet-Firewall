@@ -1,0 +1,705 @@
+//! Windows 服务：把「采集 + 拦截」放在 LocalSystem 下常驻，GUI 以普通用户身份
+//! 通过命名管道连接。
+//!
+//! 协议与 0.2 的 helper stdin/stdout 完全一致：服务每秒写一行 JSON 快照，
+//! 客户端写一行 JSON 命令。好处：
+//! - GUI 不再需要 UAC，也不再持有管理员 token；
+//! - 关掉 GUI 后规则仍然生效（服务继续跑）；
+//! - WFP 是 dynamic 会话，服务停止/退出时由内核自动摘过滤器。
+//!
+//! 权限边界：服务注册为 `LocalSystem`，安装/卸载/启停需要管理员；
+//! 管道 ACL 允许本机 `Authenticated Users` 读写，服务进程本身仍以 SYSTEM 做所有动作。
+
+use crate::ledger::{FlowBucket, Ledger, Record};
+use crate::model::{now_unix, Cmd, Snapshot};
+use crate::platform::windows::WindowsBackend;
+use crate::platform::Backend;
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::time::{Duration, Instant};
+
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, LocalFree, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
+    HANDLE, HLOCAL,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::PSECURITY_DESCRIPTOR;
+use windows::Win32::Security::SECURITY_ATTRIBUTES;
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, OPEN_EXISTING,
+    PIPE_ACCESS_DUPLEX,
+};
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PeekNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+};
+use windows::Win32::System::Services::{
+    ChangeServiceConfig2W, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
+    OpenServiceW, QueryServiceStatusEx, RegisterServiceCtrlHandlerExW, SetServiceStatus,
+    StartServiceCtrlDispatcherW, StartServiceW, SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE,
+    SC_STATUS_PROCESS_INFO, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_ALL_ACCESS,
+    SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
+    SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_QUERY_STATUS, SERVICE_RUNNING,
+    SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE,
+    SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED,
+    SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+pub const SERVICE_NAME: &str = "skynet-firewall";
+pub const DISPLAY_NAME: &str = "天网哨兵 Skynet Firewall";
+pub const PIPE_NAME: &str = r"\\.\pipe\skynet-firewall";
+
+static STOP: AtomicBool = AtomicBool::new(false);
+static STATUS_HANDLE: AtomicIsize = AtomicIsize::new(0);
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+// ============================================================================
+// 服务本体
+// ============================================================================
+
+pub fn run_dispatcher() -> Result<(), String> {
+    let mut name = wide(SERVICE_NAME);
+    let table = [
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: PWSTR(name.as_mut_ptr()),
+            lpServiceProc: Some(service_main),
+        },
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: PWSTR::null(),
+            lpServiceProc: None,
+        },
+    ];
+    unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) }
+        .map_err(|e| format!("StartServiceCtrlDispatcher 失败：{e}"))
+}
+
+unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
+    let name = wide(SERVICE_NAME);
+    match unsafe { RegisterServiceCtrlHandlerExW(PCWSTR(name.as_ptr()), Some(handler), None) } {
+        Ok(h) => STATUS_HANDLE.store(h.0 as isize, Ordering::SeqCst),
+        Err(_) => return,
+    }
+    set_status(SERVICE_START_PENDING, 0, 3000);
+    STOP.store(false, Ordering::SeqCst);
+    set_status(
+        SERVICE_RUNNING,
+        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+        0,
+    );
+    run_server();
+    set_status(SERVICE_STOPPED, 0, 0);
+}
+
+unsafe extern "system" fn handler(
+    control: u32,
+    _event_type: u32,
+    _event: *mut core::ffi::c_void,
+    _ctx: *mut core::ffi::c_void,
+) -> u32 {
+    if control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN {
+        STOP.store(true, Ordering::SeqCst);
+        set_status(SERVICE_STOP_PENDING, 0, 5000);
+        // 服务线程可能正阻塞在 ConnectNamedPipe。自己连一下管道把它叫醒。
+        poke_pipe();
+    }
+    0
+}
+
+fn set_status(state: SERVICE_STATUS_CURRENT_STATE, accepted: u32, wait_hint: u32) {
+    let raw = STATUS_HANDLE.load(Ordering::SeqCst);
+    if raw == 0 {
+        return;
+    }
+    let status = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: state,
+        dwControlsAccepted: accepted,
+        dwWin32ExitCode: 0,
+        dwServiceSpecificExitCode: 0,
+        dwCheckPoint: 0,
+        dwWaitHint: wait_hint,
+    };
+    unsafe {
+        let _ = SetServiceStatus(
+            SERVICE_STATUS_HANDLE(raw as *mut core::ffi::c_void),
+            &status,
+        );
+    }
+}
+
+fn poke_pipe() {
+    let name = wide(PIPE_NAME);
+    if let Ok(h) = unsafe {
+        CreateFileW(
+            PCWSTR(name.as_ptr()),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_NONE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    } {
+        let _ = unsafe { CloseHandle(h) };
+    }
+}
+
+fn run_server() {
+    let mut backend = WindowsBackend::new();
+    while !STOP.load(Ordering::SeqCst) {
+        let pipe = match create_pipe() {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("创建命名管道失败：{e}");
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+        };
+        let connected = match unsafe { ConnectNamedPipe(pipe, None) } {
+            Ok(()) => true,
+            Err(e) => (e.code().0 as u32 & 0xFFFF) == ERROR_PIPE_CONNECTED.0,
+        };
+        if STOP.load(Ordering::SeqCst) {
+            let _ = unsafe { CloseHandle(pipe) };
+            break;
+        }
+        if connected {
+            eprintln!("客户端已连接");
+            serve_client(pipe, &mut backend);
+            eprintln!("客户端已断开");
+            let _ = unsafe { DisconnectNamedPipe(pipe) };
+        }
+        let _ = unsafe { CloseHandle(pipe) };
+        if !connected {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    let _ = backend.release();
+}
+
+fn create_pipe() -> Result<HANDLE, String> {
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SYSTEM / Administrators 全权，普通已认证用户读写。管道只在本机。
+    let sddl = wide("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)");
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+    }
+    .map_err(|e| format!("解析管道 ACL 失败：{e}"))?;
+
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: false.into(),
+    };
+    let name = wide(PIPE_NAME);
+    let result = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(name.as_ptr()),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            1 << 20,
+            1 << 20,
+            0,
+            Some(&sa),
+        )
+    };
+    let _ = unsafe { LocalFree(Some(HLOCAL(sd.0))) };
+    if result.is_invalid() {
+        let code = unsafe { GetLastError() };
+        Err(format!("CreateNamedPipe 失败（Win32 {}）", code.0))
+    } else {
+        Ok(result)
+    }
+}
+
+fn serve_client(pipe: HANDLE, backend: &mut WindowsBackend) {
+    let mut notice = backend.take_note();
+    let mut last = Snapshot::default();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut last_send = Instant::now() - Duration::from_secs(2);
+
+    let mut ledger = Some(Ledger::new(crate::ledger::default_dir()));
+    if let Some(l) = ledger.as_mut() {
+        let _ = l.prune(now_unix(), 14);
+    }
+    let mut bucket = FlowBucket::new(now_unix());
+    let mut prev_totals: std::collections::HashMap<String, (u64, u64)> =
+        std::collections::HashMap::new();
+
+    loop {
+        if STOP.load(Ordering::SeqCst) {
+            break;
+        }
+
+        // 读命令（非阻塞）
+        let mut avail = 0u32;
+        if unsafe { PeekNamedPipe(pipe, None, 0, None, Some(&mut avail), None) }.is_err() {
+            break;
+        }
+        if avail > 0 {
+            let mut tmp = [0u8; 8192];
+            let mut got = 0u32;
+            if unsafe { ReadFile(pipe, Some(&mut tmp), Some(&mut got), None) }.is_err() {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..got as usize]);
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let line = String::from_utf8_lossy(&buf[..pos]).trim().to_string();
+                buf.drain(..=pos);
+                if line.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<Cmd>(&line) {
+                    Ok(Cmd::Quit) => return,
+                    Ok(cmd) => handle_cmd(cmd, backend, &last, &mut notice, &mut ledger),
+                    Err(e) => eprintln!("看不懂的命令：{e}"),
+                }
+            }
+        }
+
+        if last_send.elapsed() >= Duration::from_millis(1000) {
+            let mut snap = backend.snapshot(0);
+            snap.ts = now_unix();
+            last = snap.clone();
+
+            let deltas = crate::ledger::flow_deltas(&mut prev_totals, &snap.apps);
+            if prev_totals.len() > 64 {
+                let live: std::collections::HashSet<String> =
+                    snap.apps.iter().map(|a| a.key.clone()).collect();
+                prev_totals.retain(|k, _| live.contains(k));
+            }
+            if let Some(recs) = bucket.push(snap.ts, &deltas) {
+                if let Some(l) = ledger.as_mut() {
+                    for r in recs {
+                        let _ = l.append(&r);
+                    }
+                }
+            }
+
+            if let Some(n) = notice.take() {
+                snap.notice = Some(n);
+            }
+            let mut line = match serde_json::to_vec(&snap) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            line.push(b'\n');
+            if !write_all(pipe, &line) {
+                break;
+            }
+            last_send = Instant::now();
+        }
+
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    if let Some(l) = ledger.as_mut() {
+        for r in bucket.drain() {
+            let _ = l.append(&r);
+        }
+    }
+}
+
+fn handle_cmd(
+    cmd: Cmd,
+    backend: &mut WindowsBackend,
+    last: &Snapshot,
+    notice: &mut Option<String>,
+    ledger: &mut Option<Ledger>,
+) {
+    let (what, target, detail, ok, msg) = match cmd {
+        Cmd::Block { key } => {
+            let found = last.apps.iter().find(|a| a.key == key);
+            let pids = found.map(|a| a.pids.clone()).unwrap_or_default();
+            let conns = found.map(|a| a.conn_list.clone()).unwrap_or_default();
+            match backend.block(&key, &pids, &conns) {
+                Ok(()) => (
+                    "block",
+                    key.clone(),
+                    format!("{} 个进程，{} 条连接", pids.len(), conns.len()),
+                    true,
+                    format!("已阻断（{} 个进程）", pids.len()),
+                ),
+                Err(e) => (
+                    "block",
+                    key.clone(),
+                    e.to_string(),
+                    false,
+                    format!("阻断失败：{e}"),
+                ),
+            }
+        }
+        Cmd::Kill { key, exe } => {
+            let pids = last
+                .apps
+                .iter()
+                .find(|a| a.key == key)
+                .map(|a| a.pids.clone())
+                .unwrap_or_default();
+            let (msg, ok) = match kill_pids(&pids, &exe) {
+                Ok((0, 0)) => ("没有可关闭的进程（可能已退出）".to_string(), false),
+                Ok((n, skipped)) if skipped > 0 => (
+                    format!("已强制结束 {n} 个进程（{skipped} 个 pid 已易主，跳过）"),
+                    true,
+                ),
+                Ok((n, _)) => (format!("已强制结束 {n} 个进程"), true),
+                Err(e) => (format!("关闭进程失败：{e}"), false),
+            };
+            ("kill", key.clone(), exe, ok, msg)
+        }
+        Cmd::Unblock { key } => match backend.unblock(&key) {
+            Ok(()) => (
+                "unblock",
+                key.clone(),
+                String::new(),
+                true,
+                "已解除阻断".to_string(),
+            ),
+            Err(e) => (
+                "unblock",
+                key.clone(),
+                e.to_string(),
+                false,
+                format!("解除失败：{e}"),
+            ),
+        },
+        Cmd::SetLevel { level } => (
+            "level",
+            format!("{level:?}").to_lowercase(),
+            String::new(),
+            false,
+            "Windows 版暂不支持入站端口防护".to_string(),
+        ),
+        // 服务模式下 GUI 关闭不应该解除防护；规则留给服务继续执行。
+        Cmd::Release => (
+            "release",
+            String::new(),
+            String::new(),
+            true,
+            "服务继续运行，过滤规则保持生效".to_string(),
+        ),
+        Cmd::Quit => return,
+    };
+
+    *notice = Some(msg);
+    if let Some(l) = ledger.as_mut() {
+        let _ = l.append(&Record::Action {
+            ts: now_unix(),
+            actor: "ui".to_string(),
+            what: what.to_string(),
+            target,
+            detail,
+            ok,
+        });
+    }
+}
+
+fn write_all(pipe: HANDLE, bytes: &[u8]) -> bool {
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let mut written = 0u32;
+        if unsafe { WriteFile(pipe, Some(&bytes[off..]), Some(&mut written), None) }.is_err() {
+            return false;
+        }
+        if written == 0 {
+            return false;
+        }
+        off += written as usize;
+    }
+    true
+}
+
+fn kill_pids(pids: &[i32], expect_exe: &str) -> Result<(usize, usize), String> {
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    let mut killed = 0;
+    let mut skipped = 0;
+    for pid in pids {
+        let pid = *pid as u32;
+        if pid == 0 {
+            continue;
+        }
+        let path = crate::platform::windows::process_exe(pid);
+        let same = match &path {
+            Some(p) => expect_exe.is_empty() || p.eq_ignore_ascii_case(expect_exe),
+            None => false,
+        };
+        if !same {
+            skipped += 1;
+            continue;
+        }
+        let handle = match unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
+            Ok(h) => h,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
+        let ok = unsafe { TerminateProcess(handle, 1) }.is_ok();
+        let _ = unsafe { CloseHandle(handle) };
+        if ok {
+            killed += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+    Ok((killed, skipped))
+}
+
+// ============================================================================
+// 安装 / 卸载 / 启停
+// ============================================================================
+
+pub fn install() -> Result<(), String> {
+    let scm = open_scm(SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT)?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let bin = format!("\"{}\" run", exe.display());
+    let name = wide(SERVICE_NAME);
+    let display = wide(DISPLAY_NAME);
+    let bin_w = wide(&bin);
+
+    let service = unsafe {
+        CreateServiceW(
+            scm,
+            PCWSTR(name.as_ptr()),
+            PCWSTR(display.as_ptr()),
+            SERVICE_ALL_ACCESS,
+            SERVICE_WIN32_OWN_PROCESS,
+            SERVICE_AUTO_START,
+            SERVICE_ERROR_NORMAL,
+            PCWSTR(bin_w.as_ptr()),
+            PCWSTR::null(),
+            None,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            PCWSTR::null(),
+        )
+    };
+    let service = match service {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(scm) };
+            return Err(format!("创建服务失败（可能已安装）：{e}"));
+        }
+    };
+
+    let mut desc = wide("联网进程观测与按应用 WFP 阻断");
+    let desc = SERVICE_DESCRIPTIONW {
+        lpDescription: PWSTR(desc.as_mut_ptr()),
+    };
+    let _ = unsafe {
+        ChangeServiceConfig2W(
+            service,
+            SERVICE_CONFIG_DESCRIPTION,
+            Some(&desc as *const _ as *const core::ffi::c_void),
+        )
+    };
+    let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(service) };
+    let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(scm) };
+
+    start()
+}
+
+pub fn uninstall() -> Result<(), String> {
+    let _ = stop();
+    let scm = open_scm(SC_MANAGER_CONNECT)?;
+    let name = wide(SERVICE_NAME);
+    let service = unsafe { OpenServiceW(scm, PCWSTR(name.as_ptr()), SERVICE_ALL_ACCESS) };
+    let result = match service {
+        Ok(h) => {
+            let r = unsafe { DeleteService(h) }.map_err(|e| format!("删除服务失败：{e}"));
+            let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(h) };
+            r
+        }
+        Err(e) => Err(format!("打开服务失败：{e}")),
+    };
+    if result.is_ok() {
+        // DeleteService 是标记删除；SCM 真正移除前 CreateService 会报「marked for deletion」。
+        for _ in 0..50 {
+            let probe = unsafe { OpenServiceW(scm, PCWSTR(name.as_ptr()), SERVICE_QUERY_STATUS) };
+            match probe {
+                Ok(h) => {
+                    let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(h) };
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(scm) };
+    result
+}
+
+pub fn start() -> Result<(), String> {
+    let scm = open_scm(SC_MANAGER_CONNECT)?;
+    let name = wide(SERVICE_NAME);
+    let service = unsafe {
+        OpenServiceW(
+            scm,
+            PCWSTR(name.as_ptr()),
+            SERVICE_START | SERVICE_QUERY_STATUS,
+        )
+    };
+    let result = match service {
+        Ok(h) => {
+            let r = unsafe { StartServiceW(h, None) }.map_err(|e| format!("启动服务失败：{e}"));
+            let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(h) };
+            r
+        }
+        Err(e) => Err(format!("打开服务失败：{e}")),
+    };
+    let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(scm) };
+    result
+}
+
+pub fn stop() -> Result<(), String> {
+    let scm = open_scm(SC_MANAGER_CONNECT)?;
+    let name = wide(SERVICE_NAME);
+    let service = unsafe {
+        OpenServiceW(
+            scm,
+            PCWSTR(name.as_ptr()),
+            SERVICE_STOP | SERVICE_QUERY_STATUS,
+        )
+    };
+    let service = match service {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(scm) };
+            return Err(format!("打开服务失败：{e}"));
+        }
+    };
+
+    if let Ok(s) = query_status(service) {
+        if s.dwCurrentState == SERVICE_STOPPED {
+            let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(service) };
+            let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(scm) };
+            return Ok(());
+        }
+    }
+
+    let mut status = SERVICE_STATUS::default();
+    let result = unsafe { ControlService(service, SERVICE_CONTROL_STOP, &mut status) };
+    if let Err(e) = result {
+        let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(service) };
+        let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(scm) };
+        // 已经停着就不算失败
+        return Err(format!("停止服务失败：{e}"));
+    }
+
+    for _ in 0..100 {
+        match query_status(service) {
+            Ok(s) if s.dwCurrentState == SERVICE_STOPPED => break,
+            Ok(_) => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) => break,
+        }
+    }
+    let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(service) };
+    let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(scm) };
+    Ok(())
+}
+
+pub fn query() -> Result<Option<String>, String> {
+    let scm = open_scm(SC_MANAGER_CONNECT)?;
+    let name = wide(SERVICE_NAME);
+    let service = unsafe { OpenServiceW(scm, PCWSTR(name.as_ptr()), SERVICE_QUERY_STATUS) };
+    let result = match service {
+        Ok(h) => {
+            let r = query_status(h).map(|s| Some(state_label(s.dwCurrentState)));
+            let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(h) };
+            r
+        }
+        Err(_) => Ok(None),
+    };
+    let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(scm) };
+    result
+}
+
+fn query_status(
+    service: windows::Win32::System::Services::SC_HANDLE,
+) -> Result<SERVICE_STATUS_PROCESS, String> {
+    let mut status = SERVICE_STATUS_PROCESS::default();
+    let mut needed = 0u32;
+    let buf = unsafe {
+        std::slice::from_raw_parts_mut(
+            &mut status as *mut SERVICE_STATUS_PROCESS as *mut u8,
+            size_of::<SERVICE_STATUS_PROCESS>(),
+        )
+    };
+    unsafe { QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, Some(buf), &mut needed) }
+        .map_err(|e| format!("查询服务状态失败：{e}"))?;
+    Ok(status)
+}
+
+fn state_label(state: SERVICE_STATUS_CURRENT_STATE) -> String {
+    if state == SERVICE_RUNNING {
+        "运行中".into()
+    } else if state == SERVICE_STOPPED {
+        "已停止".into()
+    } else if state == SERVICE_START_PENDING {
+        "正在启动".into()
+    } else if state == SERVICE_STOP_PENDING {
+        "正在停止".into()
+    } else {
+        format!("状态 {}", state.0)
+    }
+}
+
+fn open_scm(access: u32) -> Result<windows::Win32::System::Services::SC_HANDLE, String> {
+    unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), access) }
+        .map_err(|e| format!("打开服务管理器失败：{e}"))
+}
+
+/// 前台调试：直接跑管道服务，不经过 SCM。需要管理员。
+pub fn run_console() -> Result<(), String> {
+    STOP.store(false, Ordering::SeqCst);
+    run_server();
+    Ok(())
+}
+
+/// 普通用户执行 install/uninstall 等命令时，用 UAC 重新拉起自己。
+/// 返回 true = 已经拉起新进程，调用方应退出。
+pub fn ensure_admin_and_rerun(args: &[String]) -> bool {
+    if crate::platform::windows::is_privileged() {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let mut exe_w: Vec<u16> = exe.as_os_str().encode_wide().collect();
+    exe_w.push(0);
+    let params = args
+        .iter()
+        .map(|a| format!("\"{a}\""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut params_w: Vec<u16> = params.encode_utf16().collect();
+    params_w.push(0);
+    let h = unsafe {
+        ShellExecuteW(
+            None,
+            w!("runas"),
+            PCWSTR(exe_w.as_ptr()),
+            PCWSTR(params_w.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    (h.0 as isize) > 32
+}
+
+use std::os::windows::ffi::OsStrExt;

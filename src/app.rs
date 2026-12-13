@@ -10,8 +10,7 @@ use egui::{
     Rect, RichText, Sense, Stroke, StrokeKind, Ui,
 };
 use std::collections::HashMap;
-use std::io::Write;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::fs::File;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
@@ -201,56 +200,23 @@ fn push_point(w: &mut Wave, up: f64, down: f64) {
     }
 }
 
+/// 到服务的连接。服务没安装/没启动时 connect 返回错误，界面按退避重试。
 struct Helper {
-    child: Child,
-    stdin: ChildStdin,
+    writer: File,
     rx: Receiver<String>,
 }
 
 impl Helper {
-    fn spawn() -> Result<Self, String> {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let helper = exe
-            .parent()
-            .map(|d| d.join("fwhelper.exe"))
-            .ok_or("找不到 helper 路径")?;
-        if !helper.exists() {
-            return Err(format!("找不到 {}", helper.display()));
-        }
-        // helper 是 console 子系统；不设 CREATE_NO_WINDOW 会在提权后闪一个黑框。
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut child = Command::new(&helper)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("启动采集器失败：{e}"))?;
-        let stdout = child.stdout.take().ok_or("采集器无输出")?;
-        let stdin = child.stdin.take().ok_or("采集器无输入")?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            use std::io::{BufRead, BufReader};
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                match line {
-                    Ok(l) => {
-                        if tx.send(l).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        Ok(Self { child, stdin, rx })
+    fn connect() -> Result<Self, String> {
+        let link = crate::client::connect()?;
+        Ok(Self {
+            writer: link.writer,
+            rx: link.rx,
+        })
     }
 
     fn send(&mut self, cmd: &Cmd) -> Result<(), String> {
-        let line = serde_json::to_string(cmd).map_err(|e| e.to_string())?;
-        writeln!(self.stdin, "{line}").map_err(|e| format!("给采集器发命令失败：{e}"))?;
-        self.stdin.flush().map_err(|e| e.to_string())
+        crate::client::send(&mut self.writer, cmd)
     }
 }
 
@@ -266,10 +232,14 @@ impl Sentinel {
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
             .map(|secs| std::time::Instant::now() + std::time::Duration::from_secs_f32(secs));
-        let (helper, status) = match Helper::spawn() {
-            Ok(h) => (Some(h), "正在连接采集器…".to_string()),
+        let (helper, status) = match Helper::connect() {
+            Ok(h) => (Some(h), "正在连接服务…".to_string()),
             Err(e) => (None, e),
         };
+        // 服务没装/没启动时，界面自己按退避重试，不能只靠用户点「重连」。
+        let reconnect_at = helper
+            .is_none()
+            .then(|| std::time::Instant::now() + Duration::from_secs(1));
         let snap = Snapshot::default();
         Self {
             pinned,
@@ -280,7 +250,7 @@ impl Sentinel {
             status,
             detail_open: true,
             kill_confirm: None,
-            reconnect_at: None,
+            reconnect_at,
             reconnect_tries: 0,
             query: String::new(),
             only_active: false,
@@ -664,12 +634,11 @@ impl Sentinel {
     /// 走托盘「退出」的同一串动作：退出测时、抓栈定位都靠这条路径。
     /// 提成方法是为了 QA 旋钮能原样复用，不复制一份逻辑出来。
     fn quit_from_tray(&mut self, ctx: &egui::Context) {
-        eprintln!("退出：开始（发 Release/Quit，再关窗口）");
+        eprintln!("退出：开始（断开服务连接，再关窗口）");
         let t0 = std::time::Instant::now();
         self.quitting = true;
         self.shutdown();
-        eprintln!("退出：命令已发给采集器，用时 {:?}", t0.elapsed());
-        // 先注销托盘再关窗口：D-Bus 上的 SNI 名字不清掉，桌面的运行点会一直留着
+        eprintln!("退出：已通知服务断开，用时 {:?}", t0.elapsed());
         crate::tray::shutdown_tray();
         // Windows 的图标挂在 Tray 句柄上，drop 掉它 Shell_NotifyIcon 才会摘图标。
         self.tray = None;
@@ -678,10 +647,9 @@ impl Sentinel {
         eprintln!("退出：已发 Close，用时 {:?}", t0.elapsed());
     }
 
-    /// 真退出：摘规则、退采集器。关窗口（收到托盘）不走这里。
+    /// 真退出：断开与服务的连接。服务继续跑，拦截规则保持生效。
     fn shutdown(&mut self) {
         if let Some(h) = self.helper.as_mut() {
-            let _ = h.send(&Cmd::Release);
             let _ = h.send(&Cmd::Quit);
         }
     }
@@ -775,17 +743,12 @@ impl Sentinel {
             }
         }
         if gone {
-            // 必须收割一次，否则子进程会变成僵尸挂在进程表里。
-            // 先 kill 再 wait：管道关了但进程还活着时，直接 wait 会卡住 UI 线程。
-            if let Some(mut dead) = self.helper.take() {
-                let _ = dead.child.kill();
-                let _ = dead.child.wait();
-            }
+            self.helper = None;
             if self.reconnect_at.is_none() {
                 self.reconnect_at = Some(std::time::Instant::now() + Duration::from_secs(1));
                 self.reconnect_tries = 0;
             }
-            self.status = "采集器断开，正在重连…".into();
+            self.status = "服务断开，正在重连…".into();
         }
         if got {
             ctx.request_repaint();
@@ -793,12 +756,12 @@ impl Sentinel {
         }
 
         if got {
-            // 首次拿到快照后把「是不是管理员」说清楚：未提权时能看连接，
-            // 但字节速率和拦截都不可用，不能装成一切正常。
+            // 服务是 SYSTEM，正常时 privileged=true。异常时如实说，
+            // 不要让用户以为拦截已经生效。
             self.status = if self.snap.privileged {
-                "采集器以管理员运行，可观测与拦截".to_string()
+                "服务已连接（SYSTEM）：可观测与拦截".to_string()
             } else {
-                "未提权：只能观测连接，看不到速率、也不能拦截".to_string()
+                "已连接，但服务没有权限改 WFP：只能观测".to_string()
             };
         }
         self.sync_selection();
@@ -922,19 +885,19 @@ impl Sentinel {
         if std::time::Instant::now() < at {
             return;
         }
-        match Helper::spawn() {
+        match Helper::connect() {
             Ok(h) => {
                 self.helper = Some(h);
                 self.reconnect_at = None;
                 self.reconnect_tries = 0;
-                self.notice = Some(("采集器已重新连上".into(), theme::OK));
-                self.status = "采集器已启动".into();
+                self.notice = Some(("服务已重新连上".into(), theme::OK));
+                self.status = "服务已连接".into();
             }
             Err(e) => {
                 self.reconnect_tries = self.reconnect_tries.saturating_add(1);
                 let secs = (1u64 << self.reconnect_tries.min(4)).min(30);
                 self.reconnect_at = Some(std::time::Instant::now() + Duration::from_secs(secs));
-                self.status = format!("采集器断开，{secs} 秒后重试（{e}）");
+                self.status = format!("服务未连接，{secs} 秒后重试（{e}）");
             }
         }
     }
@@ -1067,7 +1030,7 @@ impl Sentinel {
 
     fn send(&mut self, cmd: Cmd) {
         let Some(h) = self.helper.as_mut() else {
-            self.notice = Some(("采集器没在运行".into(), theme::DANGER));
+            self.notice = Some(("服务未连接".into(), theme::DANGER));
             return;
         };
         match h.send(&cmd) {
@@ -1081,9 +1044,12 @@ impl Sentinel {
     }
 
     fn toggle_block(&mut self, app: &AppNet) {
-        // 没有特权时改不了 WFP，直接说清楚，别让按钮点了像坏了一样。
+        // 服务没连上、或服务本身没有权限时改不了 WFP。
         if !self.snap.privileged {
-            self.notice = Some(("要改 WFP 过滤规则需要管理员授权".into(), theme::WARN));
+            self.notice = Some((
+                "服务未连接或未以 SYSTEM 运行，无法改 WFP（需要管理员授权安装/启动服务）".into(),
+                theme::WARN,
+            ));
             return;
         }
         let blocked = app.blocked;
@@ -1250,32 +1216,30 @@ impl Sentinel {
                             && self.snap.error.is_none()
                             && ui
                                 .add(
-                                    Button::new(RichText::new("以管理员重新启动").size(11.5))
-                                        .min_size(vec2(132.0, 24.0)),
+                                    Button::new(RichText::new("重连服务").size(11.5))
+                                        .min_size(vec2(88.0, 24.0)),
                                 )
                                 .clicked()
                         {
-                            self.elevate(ui.ctx());
+                            self.reconnect_now();
                         }
                     });
                 });
             });
     }
 
-    fn elevate(&mut self, ctx: &egui::Context) {
-        if crate::platform::windows::is_elevated() {
-            self.notice = Some(("已经在管理员权限下运行".into(), theme::OK));
-            return;
-        }
-        // 新实例启动后会立刻抢单实例锁。必须先把锁交出去，否则它会以为
-        // 旧实例还在、叫一声就退出，最后两个都没了。
-        crate::tray::release_single_instance();
-        if crate::platform::windows::relaunch_elevated() {
-            self.quit_from_tray(ctx);
-        } else {
-            // UAC 被取消：还在运行，把锁抢回来。
-            let _ = crate::tray::claim_single_instance();
-            self.notice = Some(("提权被取消".into(), theme::DANGER));
+    /// 手动重连服务，不等退避计时。GUI 本身永远不提权。
+    fn reconnect_now(&mut self) {
+        match Helper::connect() {
+            Ok(h) => {
+                self.helper = Some(h);
+                self.reconnect_at = None;
+                self.reconnect_tries = 0;
+                self.notice = Some(("服务已连接".into(), theme::OK));
+            }
+            Err(e) => {
+                self.notice = Some((format!("服务未运行：{e}"), theme::DANGER));
+            }
         }
     }
 
@@ -1426,7 +1390,7 @@ impl Sentinel {
                         } else if self.snap.privileged {
                             "当前没有联网进程"
                         } else {
-                            "未提权：能看到连接，但看不到字节速率、也不能拦截"
+                            "服务未连接：请确认天网哨兵服务已安装并启动"
                         };
                         ui.label(RichText::new(msg).size(12.0).color(theme::FAINT));
                     });
@@ -1935,11 +1899,6 @@ fn hide_to_tray(ctx: &egui::Context) {
 
 impl eframe::App for Sentinel {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        // 回收已退出的采集器。被 SIGTERM 杀掉的 helper 只是「死了」，还得父进程 wait
-        // 一次才会消失；不然每次重启都在进程表里留一个 defunct，`pgrep` 也会数错。
-        if let Some(h) = self.helper.as_mut() {
-            let _ = h.child.try_wait();
-        }
         if let Some(at) = self.qa_box_at {
             if std::time::Instant::now() >= at {
                 self.qa_box_at = None;

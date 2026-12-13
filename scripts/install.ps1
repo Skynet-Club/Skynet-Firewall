@@ -14,12 +14,30 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw "需要管理员权限：右键 PowerShell -> 以管理员身份运行，再执行本脚本"
 }
 
-Get-Process Skynet-Firewall, fwhelper -ErrorAction SilentlyContinue | Stop-Process -Force
-
 $dest = Join-Path $env:ProgramFiles "SkynetFirewall"
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
+
+# 旧版本/旧服务先停掉，否则 exe 被占用无法覆盖
+Get-Process Skynet-Firewall, fwservice, fwhelper -ErrorAction SilentlyContinue | Stop-Process -Force
+
+$oldService = Join-Path $dest "fwservice.exe"
+if (Test-Path $oldService) {
+    & $oldService uninstall 2>$null | Out-Null
+}
+# 兜底：服务可能是从别的路径注册的
+$svc = Get-Service -Name "skynet-firewall" -ErrorAction SilentlyContinue
+if ($svc) {
+    Stop-Service -Name "skynet-firewall" -Force -ErrorAction SilentlyContinue
+    sc.exe delete skynet-firewall | Out-Null
+    Start-Sleep -Milliseconds 800
+}
+
 Copy-Item (Join-Path $src "Skynet-Firewall.exe") $dest -Force
-Copy-Item (Join-Path $src "fwhelper.exe") $dest -Force
+Copy-Item (Join-Path $src "fwservice.exe") $dest -Force
+
+# 注册并启动 LocalSystem 服务
+& (Join-Path $dest "fwservice.exe") install
+if ($LASTEXITCODE -ne 0) { throw "服务安装失败" }
 
 $startMenu = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs"
 $lnk = Join-Path $startMenu "天网哨兵.lnk"
@@ -32,4 +50,4 @@ $shortcut.Save()
 
 Write-Host "已安装到 $dest"
 Write-Host "开始菜单：$lnk"
-Write-Host "启动后会弹 UAC，同意即可。"
+Write-Host "服务已安装并启动；GUI 以普通用户运行，不再弹 UAC。"

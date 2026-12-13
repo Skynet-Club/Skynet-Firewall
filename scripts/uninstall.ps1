@@ -10,12 +10,19 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw "需要管理员权限：右键 PowerShell -> 以管理员身份运行，再执行本脚本"
 }
 
-Get-Process Skynet-Firewall, fwhelper -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process Skynet-Firewall, fwservice, fwhelper -ErrorAction SilentlyContinue | Stop-Process -Force
 
 $dest = Join-Path $env:ProgramFiles "SkynetFirewall"
-$helper = Join-Path $dest "fwhelper.exe"
-if (Test-Path $helper) {
-    & $helper --release
+$service = Join-Path $dest "fwservice.exe"
+if (Test-Path $service) {
+    & $service uninstall
+} else {
+    # 服务可能从别的路径注册
+    $svc = Get-Service -Name "skynet-firewall" -ErrorAction SilentlyContinue
+    if ($svc) {
+        Stop-Service -Name "skynet-firewall" -Force -ErrorAction SilentlyContinue
+        sc.exe delete skynet-firewall | Out-Null
+    }
 }
 
 $lnk = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\天网哨兵.lnk"

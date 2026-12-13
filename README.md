@@ -9,22 +9,28 @@
 - 一键阻断：按 **exe 路径** 断掉这个应用，不影响同终端里的其他程序
 - 阻断规则持久化：关掉界面、重启机器后规则还在，应用一出现就自动拦住
 
-> 版本：0.2.0。观测与按应用阻断（WFP）可用；自动入站端口防护
-> （Linux 版的三档安全级别）还没做。
+> 版本：0.3.0。观测与按应用阻断（WFP）可用，GUI 不再提权；
+> 自动入站端口防护（Linux 版的三档安全级别）还没做。
 
 ---
 
 ## 架构
 
 ```
-Skynet-Firewall.exe   GUI，普通用户启动，需要管理员时自己弹 UAC 重启
-   │  stdin/stdout，NDJSON：每秒一帧 Snapshot，命令一行一条
+Skynet-Firewall.exe        GUI，普通用户身份，不需要 UAC
+   │  命名管道 \\.\pipe\skynet-firewall
+   │  NDJSON：每秒一帧 Snapshot，命令一行一条
    ▼
-fwhelper.exe          采集 + 拦截，随 GUI 以管理员身份运行
+fwservice.exe              Windows 服务，LocalSystem
+                           采集 + WFP 拦截 + 账本
 ```
 
-两个进程的原因和 Linux 版一样：采集别人的进程和改防火墙要管理员，界面不需要；
-分开之后 GUI 崩了也不会留下一个提权窗口。
+服务在安装时注册为自启动，开机即按 `rules.json` 恢复规则。GUI 只是显示和下发命令，
+本身没有任何特权；关掉 GUI 服务仍在跑，拦截规则继续生效。服务停止/卸载时
+WFP 动态会话关闭，内核自动摘掉过滤器。
+
+> 当前版本没有 GUI 连接时服务不采样、不记账（已挂上的过滤器仍然生效）。
+> 独立采样线程在路线图里。
 
 所有平台代码都在 `src/platform.rs` 的 `Backend` trait 后面：
 
@@ -58,12 +64,12 @@ Windows 实现直接用 Win32：
 
 第 5 步不能省：WFP 只拦新连接，不掐旧的，用户会看到「点了阻断还在传」。
 
-**生命周期**：WFP 会话是 `FWPM_SESSION_FLAG_DYNAMIC`，helper 退出（包括被强杀）
+**生命周期**：WFP 会话是 `FWPM_SESSION_FLAG_DYNAMIC`，服务退出（包括被强杀）
 时内核自动摘掉本次会话加的所有过滤器，不会留幽灵规则。
 
 **用户意图是持久的**：点一次「拦截」写进
-`%ProgramData%\SkynetFirewall\rules.json`，关界面/重启后仍然生效；
-下次 helper 启动时按 rules.json 重新挂过滤器。要取消只能在界面上逐个解除。
+`%ProgramData%\SkynetFirewall\rules.json`，关界面/重启/换用户后仍然生效；
+服务启动时按 rules.json 重新挂过滤器。要取消只能在界面上逐个解除。
 
 ### 语义边界（必须知道）
 
@@ -101,43 +107,47 @@ cargo build --release
 
 产物：
 
-- `target\release\Skynet-Firewall.exe`
-- `target\release\fwhelper.exe`（必须和 GUI 放在同一目录）
+- `target\release\Skynet-Firewall.exe`（GUI）
+- `target\release\fwservice.exe`（服务 + 安装工具）
 
-## 运行
+## 安装与运行
 
 ```powershell
-.\target\release\Skynet-Firewall.exe
+# 1. 安装（需要管理员；会注册 LocalSystem 自启动服务并启动）
+.\scripts\install.ps1
+
+# 2. 启动界面（普通用户，不弹 UAC）
+& "$env:ProgramFiles\SkynetFirewall\Skynet-Firewall.exe"
 ```
 
-首次启动会弹 UAC：同意后 GUI 以管理员身份重启，采集器也会继承管理员权限。
-取消 UAC 仍能启动，但**只有连接列表，没有速率，也不能拦截**；右上角可以重试提权。
+开发时也可以前台跑服务，方便看日志：
+
+```powershell
+# 管理员 PowerShell
+.\target\release\fwservice.exe console
+# 另一个普通 PowerShell
+.\target\release\Skynet-Firewall.exe
+```
 
 排障 / 运维子命令：
 
 ```powershell
-.\fwhelper.exe --once       # 打一份快照就退出，不碰 WFP
-.\fwhelper.exe --release    # 清理 pid 文件（WFP 会话随进程退出自动摘除）
+.\fwservice.exe query      # 服务状态
+.\fwservice.exe start|stop
+.\fwservice.exe --once     # 打一份快照就退出，不碰 WFP
+.\fwservice.exe --release  # 清理 pid 文件（WFP 会话随进程退出自动摘除）
 
 # 管理员自检：给一个真实 exe 挂四条 WFP 过滤器，立刻撤销（不写 rules.json）
-.\fwhelper.exe --wfp-selftest C:\Windows\System32\notepad.exe
+.\fwservice.exe --wfp-selftest C:\Windows\System32\notepad.exe
 
 .\Skynet-Firewall.exe --ledger-top 24h
 .\Skynet-Firewall.exe --ledger-tail 20
 ```
 
-## 安装
-
-```powershell
-# 需要管理员
-.\scripts\install.ps1
-```
-
-会复制到 `%ProgramFiles%\SkynetFirewall`，并在开始菜单建快捷方式。
 卸载：
 
 ```powershell
-.\scripts\uninstall.ps1   # 先摘规则，再删目录和快捷方式
+.\scripts\uninstall.ps1   # 停服务、摘过滤器、删目录和快捷方式
 ```
 
 安装包没有做代码签名；从网上下载后 Windows SmartScreen 会拦，这是预期行为，
@@ -148,13 +158,15 @@ cargo build --release
 | 路径 | 内容 |
 |---|---|
 | `%ProgramData%\SkynetFirewall\rules.json` | 用户设置的拦截规则（持久意图） |
-| `%ProgramData%\SkynetFirewall\helper.pid` | 采集器单实例锁 |
+| `%ProgramData%\SkynetFirewall\service.pid` | 服务单实例锁 |
 | `%ProgramData%\SkynetFirewall\ledger\` | 每应用每分钟流量与每次动作的 JSONL 账本 |
 
 ## 代码入口
 
 - `src/bin/fwmon.rs`：GUI（二进制名 `Skynet-Firewall`）
-- `src/bin/fwhelper.rs`：管理员采集/拦截进程
+- `src/bin/fwservice.rs`：服务宿主 + install/uninstall/start/stop/query
+- `src/service.rs`：SCM 分发、命名管道服务、NDJSON 会话
+- `src/client.rs`：GUI 侧的管道客户端
 - `src/platform.rs`：Win32 观测后端
 - `src/firewall.rs`：WFP 过滤器 + 持久化 + 断旧连接
 - `src/app.rs`：界面
@@ -165,8 +177,9 @@ cargo build --release
 ## 路线图
 
 1. 按用户过滤：把 `FWPM_CONDITION_ALE_USER_ID` 加进条件；
-2. 服务化：GUI 低权限 + `fwservice`（LocalSystem）+ 命名管道，而不是让 GUI 整体提权；
+2. 管道 ACL 收紧到「交互式登录用户」而不是所有 Authenticated Users；
 3. 入站端口策略（三档安全级别），同样用 WFP + 回环排除；
-4. ETW 短连接事件；
-5. 域名归因（ETW DNS / TLS SNI）；
-6. 安装包与代码签名。
+4. 无 GUI 时也持续采样/记账（独立采样线程）；
+5. ETW 短连接事件；
+6. 域名归因（ETW DNS / TLS SNI）；
+7. 安装包与代码签名。

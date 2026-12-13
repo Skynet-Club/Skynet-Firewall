@@ -20,7 +20,7 @@ if ($LASTEXITCODE -ne 0) { throw "cargo build 失败" }
 $dist = Join-Path $root "dist"
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 Copy-Item (Join-Path $root "target\release\Skynet-Firewall.exe") $dist -Force
-Copy-Item (Join-Path $root "target\release\fwhelper.exe") $dist -Force
+Copy-Item (Join-Path $root "target\release\fwservice.exe") $dist -Force
 
 Write-Host "构建完成：$dist"
 Get-ChildItem $dist | Select-Object Name, Length
