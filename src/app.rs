@@ -1125,11 +1125,8 @@ impl Sentinel {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if win_button(ui, WinBtn::Close) {
-                            // 关窗口前先把规则摘掉，绝不给系统留一张拦人的表
-                            if let Some(h) = self.helper.as_mut() {
-                                let _ = h.send(&Cmd::Release);
-                                let _ = h.send(&Cmd::Quit);
-                            }
+                            // 交给 close_action 决定：有托盘就收起（服务连接不动），
+                            // 没托盘才真的退出并断开会话。
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         if win_button(ui, WinBtn::Max) {
@@ -1216,16 +1213,27 @@ impl Sentinel {
                             );
                         }
 
-                        if !self.snap.privileged
-                            && self.snap.error.is_none()
-                            && ui
+                        if self.helper.is_none() {
+                            if ui
                                 .add(
                                     Button::new(RichText::new("重连服务").size(11.5))
                                         .min_size(vec2(88.0, 24.0)),
                                 )
                                 .clicked()
-                        {
-                            self.reconnect_now();
+                            {
+                                self.reconnect_now();
+                            }
+                        } else if !self.snap.privileged {
+                            // 连上了但服务没权限：重连没用，直接说清楚。
+                            ui.label(
+                                RichText::new("服务权限不足")
+                                    .size(11.0)
+                                    .color(theme::DANGER),
+                            )
+                            .on_hover_text(
+                                "服务已连接，但没有权限改 WFP。\n\
+                                 请以管理员运行 scripts\\install.ps1 安装/启动 LocalSystem 服务。",
+                            );
                         }
                     });
                 });
@@ -1424,6 +1432,15 @@ impl Sentinel {
                         ui.painter().rect_filled(rect, 0.0, theme::ROW_HOVER);
                     }
                     let was_clicked = row_resp.clicked();
+                    // 行是自绘的；补一个可选中的语义，键盘/读屏才知道这是一行应用。
+                    row_resp.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel,
+                            true,
+                            sel,
+                            format!("{} · {} · {}", app.name, app.vendor, app.user),
+                        )
+                    });
                     // 列宽必然截断（长应用名、长厂商、路径），悬停给出完整信息，
                     // 不然那些省略号后面是什么就永远看不到
                     let extra = format!(
@@ -1490,19 +1507,25 @@ impl Sentinel {
                         x,
                         y,
                         C_VENDOR - 8.0,
-                        &app.vendor,
+                        if app.vendor == "未知" {
+                            "—"
+                        } else {
+                            &app.vendor
+                        },
                         theme::DIM,
                         false,
                         11.5,
                     );
                     x += C_VENDOR;
 
+                    // 表格里只显示账户名，域名在详情卡里给全；
+                    // 否则每行都是同一个被截断的 "SKYNET-CLUB.."，纯噪音。
                     cell_text(
                         ui,
                         x,
                         y,
                         C_USER - 8.0,
-                        &app.user,
+                        short_user(&app.user),
                         if app.mine { theme::DIM } else { theme::WARN },
                         false,
                         11.5,
@@ -1626,7 +1649,15 @@ impl Sentinel {
                 if !app.session.is_empty() {
                     kv(ui, "会话", &app.session);
                 }
-                kv(ui, "用户", &format!("{}（uid {}）", app.user, app.uid));
+                kv(
+                    ui,
+                    "用户",
+                    if app.user.is_empty() {
+                        "无法读取（受保护进程）"
+                    } else {
+                        &app.user
+                    },
+                );
                 kv(
                     ui,
                     "进程",
@@ -1692,7 +1723,7 @@ impl Sentinel {
                             ActionIcon::Ban,
                             theme::DANGER,
                             theme::DANGER.gamma_multiply(0.16),
-                            "断掉这个应用的全部出站流量（可解除）",
+                            "断掉这个应用的全部网络（出站+入站，可解除）",
                         )
                     };
                     if action_button(ui, icon, label, fg, fill, hint) {
@@ -1717,7 +1748,7 @@ impl Sentinel {
                         ktext,
                         kfg,
                         kfill,
-                        "向该应用的进程发送 SIGTERM，不可撤销",
+                        "强制结束该应用的进程（不可撤销）",
                     ) {
                         kill_req = true;
                     }
@@ -1815,12 +1846,28 @@ impl Sentinel {
                     ConnTab::Udp => "  没有 udp 连接",
                 };
 
-                // 高度写死：空列表也要占同样一块地方。
-                // 原来「没连接」走的是另一条分支、只画一行提示，窗体当场塌成一行高；
-                // 于是在应用之间切来切去时这块忽高忽低，整张详情卡跟着上下跳。
+                // 「另有 N 条」放在 terminal 上方，不占底部：
+                // terminal 的底边必须和详情卡左右内边距对齐（12px）。
+                if app.conn_list.len() < app.conns {
+                    ui.label(
+                        RichText::new(format!(
+                            "另有 {} 条未在详情中显示（阻断仍会全部断开）",
+                            app.conns - app.conn_list.len()
+                        ))
+                        .monospace()
+                        .size(10.0)
+                        .color(MATRIX_DIM),
+                    );
+                    ui.add_space(4.0);
+                }
+
+                // 终端填满分割线以下的剩余高度，而不是写死 12 行再在底部留一大块空白。
+                // terminal_frame 的上下内边距各 6px，裁掉后内容区高度就正好抵到卡片底边。
+                const TERM_FRAME_V: f32 = 12.0;
+                let body_h = (ui.available_height() - TERM_FRAME_V).max(MIN_TERM_BODY_H);
                 terminal_frame().show(ui, |ui| {
-                    ui.set_min_height(TERM_BODY_H);
-                    ui.set_max_height(TERM_BODY_H);
+                    ui.set_min_height(body_h);
+                    ui.set_max_height(body_h);
                     if shown.is_empty() {
                         ui.label(
                             RichText::new(empty_hint)
@@ -1843,17 +1890,6 @@ impl Sentinel {
                             });
                     }
                 });
-                if app.conn_list.len() < app.conns {
-                    ui.label(
-                        RichText::new(format!(
-                            "另有 {} 条超出上限未采集",
-                            app.conns - app.conn_list.len()
-                        ))
-                        .monospace()
-                        .size(10.0)
-                        .color(MATRIX_DIM),
-                    );
-                }
             });
 
         // 闭包内只置标志，动作在这里做：避免在 UI 闭包里反复借 self。
@@ -1918,7 +1954,7 @@ impl eframe::App for Sentinel {
         self.handle_tray(ui.ctx());
 
         // 关窗口分两种：
-        //   托盘菜单「退出」→ 摘规则、退 helper、真退出
+        //   托盘菜单「退出」→ 断开 GUI 会话，服务继续跑
         //   点标题栏的 X    → 收到托盘，采集和拦截继续跑（防火墙本该常驻）
         if ui.ctx().input(|i| i.viewport().close_requested()) {
             match self.close_action() {
@@ -1932,13 +1968,15 @@ impl eframe::App for Sentinel {
                         // 去"最小化"会把 208×88 的小窗也收起来，用户就没有任何入口了。
                         self.leave_mini(ui.ctx());
                     } else {
+                        self.notice =
+                            Some(("已收进托盘；从托盘菜单可以真正退出".into(), theme::OK));
                         hide_to_tray(ui.ctx());
                     }
                 }
             }
         }
 
-        // 键盘兜底：Ctrl+Q 真退出（摘规则、退 helper）。
+        // 键盘兜底：Ctrl+Q 真退出（断开 GUI 会话）。
         // 鼠标/托盘都有可能失灵，至少留一条一定能走的路。
         if ui
             .ctx()
@@ -2036,6 +2074,13 @@ fn header_row(ui: &mut Ui, wave_w: f32, sort: SortBy) -> Option<SortBy> {
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    format!("{label}：按此排序"),
+                )
+            });
             if resp.clicked() {
                 // 点已经在用的那一列 = 退回默认顺序
                 clicked = Some(if active { SortBy::Flow } else { target });
@@ -2260,6 +2305,10 @@ fn pid_list(pids: &[i32]) -> String {
     s.join(" ")
 }
 
+fn short_user(user: &str) -> &str {
+    user.rsplit_once('\\').map(|(_, name)| name).unwrap_or(user)
+}
+
 fn short_exe(exe: &str) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
     let mut s = if !home.is_empty() && exe.starts_with(&home) {
@@ -2412,6 +2461,8 @@ fn action_button(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    // 自绘按钮也要给屏幕阅读器一个名字，否则整张详情卡对辅助技术是隐形的。
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     resp.on_hover_text(hint).clicked()
 }
 
@@ -2736,10 +2787,10 @@ fn rate_short(bps: f64) -> String {
 
 /// 连接行的列布局（相对终端内容左缘）。绘制与测试共用同一组数：
 /// 改这里就等于改「哪一列在哪」，不会出现测试和实际各说各话。
-/// 连接行行高，以及终端窗体的固定内容高度（12 行）。
-/// 19.5 逻辑像素一行——再密一点在 2x 屏上就分不清行界。
+/// 连接行行高：再密一点在 2x 屏上就分不清行界。
 const CONN_ROW_H: f32 = 13.0;
-const TERM_BODY_H: f32 = CONN_ROW_H * 12.0;
+/// 窗口很矮时终端至少给 4 行，避免内容区塌没。
+const MIN_TERM_BODY_H: f32 = CONN_ROW_H * 4.0;
 
 const PEER_X: f32 = 48.0;
 const PEER_W: f32 = 96.0;
@@ -3599,5 +3650,12 @@ mod tests {
         frame(&ctx, &mut s, vec![ev]);
         let (msg, _) = s.notice.clone().expect("回车也该有提示");
         assert!(msg.contains("授权"), "提示内容不对：{msg}");
+    }
+
+    #[test]
+    fn user_domain_is_stripped_in_the_table() {
+        assert_eq!(short_user("DOMAIN\\alice"), "alice");
+        assert_eq!(short_user("alice"), "alice");
+        assert_eq!(short_user(""), "");
     }
 }
