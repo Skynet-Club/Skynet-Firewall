@@ -522,7 +522,19 @@ fn claim_pid_file() -> Result<bool, String> {
     if let Ok(text) = std::fs::read_to_string(&path) {
         if let Ok(pid) = text.trim().parse::<u32>() {
             if pid != std::process::id() && process_alive(pid) {
-                return Ok(false);
+                // PID 会复用：盘上的旧 pid 可能已经被一个无关进程占用。
+                // 只有它现在确实还是 fwservice.exe，才算另一个助手在运行。
+                let is_helper = crate::platform::windows::process_exe(pid)
+                    .map(|p| {
+                        p.rsplit(['\\', '/'])
+                            .next()
+                            .unwrap_or("")
+                            .eq_ignore_ascii_case("fwservice.exe")
+                    })
+                    .unwrap_or(false);
+                if is_helper {
+                    return Ok(false);
+                }
             }
         }
     }
