@@ -46,6 +46,7 @@ $shortcut = $shell.CreateShortcut($lnk)
 $shortcut.TargetPath = Join-Path $dest "Skynet-Firewall.exe"
 $shortcut.WorkingDirectory = $dest
 $shortcut.Description = "天网哨兵 · 联网进程观测与按应用拦截"
+$shortcut.IconLocation = "$dest\Skynet-Firewall.exe,0"
 $shortcut.Save()
 
 Write-Host "已安装到 $dest"
