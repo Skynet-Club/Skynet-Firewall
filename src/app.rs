@@ -641,6 +641,17 @@ impl Sentinel {
         }
     }
 
+    /// 收进托盘：清掉波形历史，再把工作集让给系统。
+    /// 快照/规则/选中项保留，恢复窗口后不需要重新连接服务。
+    fn drop_ui_for_background(&mut self) {
+        self.icon_tex = None;
+        self.waves.clear();
+        self.conn_rings.clear();
+        self.rate_order.clear();
+        self.total = Wave::default();
+        crate::platform::trim_working_set();
+    }
+
     fn handle_tray(&mut self, ctx: &egui::Context) {
         use crate::tray::TrayCmd;
 
@@ -2138,6 +2149,7 @@ impl eframe::App for Sentinel {
                     } else {
                         self.notice =
                             Some(("已收进托盘；从托盘菜单可以真正退出".into(), theme::OK));
+                        self.drop_ui_for_background();
                         hide_to_tray(ui.ctx());
                     }
                 }
@@ -2159,6 +2171,7 @@ impl eframe::App for Sentinel {
         if let Some(at) = self.qa_hide_at {
             if std::time::Instant::now() >= at {
                 self.qa_hide_at = None;
+                self.drop_ui_for_background();
                 hide_to_tray(ui.ctx());
                 eprintln!("QA: 已收窗口（Wayland 下是最小化）");
             }

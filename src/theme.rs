@@ -84,19 +84,93 @@ pub fn install(ctx: &Context) {
     });
 }
 
+/// 把系统字体文件映射进地址空间，而不是整份读进堆。
+///
+/// 中文字体动辄 20MB；`fs::read` 会把它记成进程私有提交内存，任务管理器里
+/// 就是实打实的二十多兆。映射页由系统按需调入、随时回收，且属于可共享的
+/// 文件页，不计入私有工作集。
+#[cfg(windows)]
+fn map_font_file(path: &str) -> Option<&'static [u8]> {
+    // 托盘收放会反复装/卸字体；映射只做一次，别每次恢复窗口都多占一段地址空间。
+    static MAPPED: std::sync::OnceLock<&'static [u8]> = std::sync::OnceLock::new();
+    if let Some(bytes) = MAPPED.get() {
+        return Some(*bytes);
+    }
+    let bytes = map_font_file_uncached(path)?;
+    let _ = MAPPED.set(bytes);
+    Some(bytes)
+}
+
+#[cfg(windows)]
+fn map_font_file_uncached(path: &str) -> Option<&'static [u8]> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, GetFileSizeEx, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_READ,
+        OPEN_EXISTING,
+    };
+    use windows::Win32::System::Memory::{
+        CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READONLY,
+    };
+
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let file = CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_GENERIC_READ.0,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+        .ok()?;
+
+        let mut size = 0i64;
+        let size_ok = GetFileSizeEx(file, &mut size).is_ok() && size > 0;
+        let mapping = if size_ok {
+            CreateFileMappingW(file, None, PAGE_READONLY, 0, 0, PCWSTR::null()).ok()
+        } else {
+            None
+        };
+        let _ = CloseHandle(file);
+
+        // 文件句柄关掉后映射仍然有效，只有 UnmapViewOfFile 才会释放。
+        let mapping = mapping?;
+        let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+        let _ = CloseHandle(mapping);
+        if view.Value.is_null() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(
+            view.Value.cast::<u8>(),
+            size as usize,
+        ))
+    }
+}
+
+/// 优先映射，失败再退回读文件（例如某些精简系统禁用了映射）。
+fn load_cjk_font(path: &str) -> Option<FontData> {
+    #[cfg(windows)]
+    if let Some(bytes) = map_font_file(path) {
+        return Some(FontData::from_static(bytes));
+    }
+    let bytes = std::fs::read(path).ok()?;
+    Some(FontData::from_owned(bytes))
+}
+
 fn install_fonts(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
     // QA/压测：FWMON_NO_CJK=1 跳过系统 CJK 字体，用来量字体占多少内存。
     let skip_cjk = std::env::var("FWMON_NO_CJK").ok().as_deref() == Some("1");
     for path in CJK_CANDIDATES.iter().filter(|_| !skip_cjk) {
-        let Ok(bytes) = std::fs::read(path) else {
+        let Some(data) = load_cjk_font(path) else {
             continue;
         };
         let name = "cjk".to_owned();
-        fonts.font_data.insert(
-            name.clone(),
-            std::sync::Arc::new(FontData::from_owned(bytes)),
-        );
+        fonts
+            .font_data
+            .insert(name.clone(), std::sync::Arc::new(data));
         fonts
             .families
             .entry(FontFamily::Proportional)

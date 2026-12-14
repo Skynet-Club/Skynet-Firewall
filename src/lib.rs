@@ -23,3 +23,6 @@ pub mod risk;
 pub mod service;
 pub mod theme;
 pub mod tray;
+
+/// 窗口标题也用来在托盘唤醒时找回主窗口，别在两个地方各写一份。
+pub const APP_TITLE: &str = "天网哨兵 · Skynet.Club";

@@ -1,7 +1,7 @@
 ﻿# 天网哨兵 / Windows 版
 
 - 仓库目录：`skynet-firewall-for-Windows`
-- 当前版本：0.3.22
+- 当前版本：0.3.23
 - 起点：从 `D:\skynet\skynet-firewall`（Linux 版 1.0.76 / Windows M1 演示分支）剥离
 - 构建目标：`x86_64-pc-windows-msvc`
 
@@ -40,6 +40,14 @@ cargo clippy --all-targets -- -D warnings
 Linux 版保留在原仓库；这里不包含 `/proc`、eBPF、cgroup、nftables、ksni、
 polkit 相关代码。两边的数据协议（`Snapshot` / `Cmd`）保持一致，方便以后抽成
 共享 crate。
+
+## 内存
+
+- 中文字体（`msyh.ttc`，约 18.8MB）用 `MapViewOfFile` 映射，不读进 Rust 堆；
+  字体页属于文件页，不计私有提交，整个进程只映射一次。
+- 收进托盘时清空波形/连接历史并调用 `EmptyWorkingSet`，私有工作集约 13–15MB；
+  快照、规则、选中项保留，恢复窗口不需要重连服务。
+- 窗口最小化时直接 `ShowWindow(SW_RESTORE)` 还原，不依赖最小化窗口里的 egui 重绘。
 
 ## 当前状态
 

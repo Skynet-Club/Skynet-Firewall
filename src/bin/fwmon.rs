@@ -27,7 +27,7 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1180.0, 720.0])
         .with_min_inner_size([980.0, 520.0])
-        .with_title("天网哨兵 · Skynet.Club")
+        .with_title(fwcore::APP_TITLE)
         // 自己画标题栏：只有这样才能把外链图标放进标题那一行。
         // 代价是拖动、最小化/最大化/关闭都得自己实现（见 app::title_bar）。
         .with_decorations(false);
@@ -43,7 +43,7 @@ fn main() -> eframe::Result {
     };
 
     let result = eframe::run_native(
-        "天网哨兵 · Skynet.Club",
+        fwcore::APP_TITLE,
         options,
         Box::new(move |cc| {
             let mut app = Sentinel::new(cc);

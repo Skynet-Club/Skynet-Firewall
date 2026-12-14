@@ -56,6 +56,8 @@ mod windows {
     static MUTEX_HANDLE: Mutex<Option<isize>> = Mutex::new(None);
     /// 唤醒事件：第二个实例 SetEvent，第一个实例在 take_wake 里 Wait(0) 收。
     static WAKE_EVENT: Mutex<Option<isize>> = Mutex::new(None);
+    /// 唤醒线程已经收到事件，等界面下一帧来取。
+    static WAKE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// UTF-16 + 结尾 NUL，供 Win32 的 `*W` API 用。
     fn wide(s: &str) -> Vec<u16> {
@@ -77,6 +79,8 @@ mod windows {
     }
 
     pub fn start(ctx: egui::Context) -> Option<Tray> {
+        // 第二个实例只能 SetEvent，不能跨进程叫醒 egui；这里专门等事件并还原窗口。
+        spawn_wake_listener(ctx.clone());
         let (tx, rx) = channel();
         let icon = load_icon()?;
 
@@ -105,6 +109,7 @@ mod windows {
                     while let Ok(event) = MenuEvent::receiver().try_recv() {
                         if event.id() == &show_id {
                             let _ = tx.send(TrayCmd::Show);
+                            restore_main_window();
                             woke = true;
                         } else if event.id() == &quit_id {
                             let _ = tx.send(TrayCmd::Quit);
@@ -119,6 +124,7 @@ mod windows {
                         } = event
                         {
                             let _ = tx.send(TrayCmd::Show);
+                            restore_main_window();
                             woke = true;
                         }
                     }
@@ -148,22 +154,46 @@ mod windows {
 
     /// 这一帧有没有收到第二个实例的唤醒。
     pub fn take_wake() -> bool {
+        WAKE_PENDING.swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// 等命名事件。第二个实例 SetEvent 时，窗口可能正最小化，
+    /// egui 不会自己重绘；这里直接让 Windows 还原窗口，再补一次重绘。
+    fn spawn_wake_listener(ctx: egui::Context) {
         use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
         use windows_sys::Win32::System::Threading::{ResetEvent, WaitForSingleObject};
 
-        let ev = WAKE_EVENT.lock().ok().and_then(|g| *g);
-        match ev {
-            Some(h) => {
-                let signaled = unsafe { WaitForSingleObject(h as _, 0) };
-                if signaled == WAIT_OBJECT_0 {
-                    // 不复位的话事件一直有信号，每一帧都会把窗口抢到前台。
-                    unsafe { ResetEvent(h as _) };
-                    true
-                } else {
-                    false
-                }
+        std::thread::spawn(move || loop {
+            let h = match WAKE_EVENT.lock().ok().and_then(|g| *g) {
+                Some(h) => h,
+                None => return,
+            };
+            if unsafe { WaitForSingleObject(h as _, u32::MAX) } != WAIT_OBJECT_0 {
+                return;
             }
-            None => false,
+            unsafe { ResetEvent(h as _) };
+            restore_main_window();
+            WAKE_PENDING.store(true, std::sync::atomic::Ordering::Release);
+            ctx.request_repaint();
+        });
+    }
+
+    /// 最小化时 winit 可能收不到重绘，托盘菜单和第二个实例都靠这里把窗口拉回来。
+    fn restore_main_window() {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        };
+
+        let title = wide(crate::APP_TITLE);
+        if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) } {
+            unsafe {
+                // 已经正常显示时只提到前台；不要对最大化窗口做 SW_RESTORE。
+                if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+            }
         }
     }
 

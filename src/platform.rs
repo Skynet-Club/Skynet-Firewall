@@ -1301,6 +1301,16 @@ pub mod windows {
     }
 }
 
+/// 把当前进程的工作集还给系统。隐藏到托盘后调用：GUI 只剩数据轮询，
+/// 没必要继续把字体/GPU 页面压在物理内存里。
+pub fn trim_working_set() {
+    use ::windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+    use ::windows::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let _ = EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
 /// 主显示器工作区的右下角（逻辑点，已按系统 DPI 换算）。
 /// 工作区已经排除了任务栏，火柴盒贴上去不会被任务栏盖住。
 pub fn work_area_bottom_right() -> Option<(f32, f32)> {
