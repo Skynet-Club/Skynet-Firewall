@@ -29,9 +29,11 @@ const C_DOWN: f32 = 76.0;
 const C_BW: f32 = 86.0;
 const PAD_L: f32 = 10.0;
 const ROW_H: f32 = 32.0;
-/// 详情卡上半区固定高度：分割线锚在这里，切换应用/页签时下面的 terminal 不上下窜。
-/// 280 能放下会话/域名/敏感端口这些可选项；超出的内容在上半区内部滚动。
-const DETAIL_TOP_H: f32 = 280.0;
+/// 详情卡上半区最大高度：分割线锚在这里，切换应用/页签时下面的 terminal 不上下窜。
+/// 310 能放下 System/svchost 这类长作用 + 风险提示；窗口矮时按下方保留区动态收缩。
+const DETAIL_TOP_MAX: f32 = 340.0;
+/// 上半区下面必须留给动作行、分割线、页签和 terminal 的最小高度。
+const DETAIL_BOTTOM_RESERVED: f32 = 137.0;
 
 // 总览右端的读数块：竖排三行，宽高都写死。
 // 宽度固定 = 图标那一列和数值右端都不会随数字位数移动；高度固定 = 三行永远在同一处。
@@ -1752,9 +1754,11 @@ impl Sentinel {
             )
             .show(ui, |ui| {
                 // 上半区固定 280px：可选项多了在内部滚动，分割线不跟着上下跑。
+                let top_h =
+                    DETAIL_TOP_MAX.min((ui.available_height() - DETAIL_BOTTOM_RESERVED).max(200.0));
                 egui::ScrollArea::vertical()
                     .id_salt("detail_top")
-                    .max_height(DETAIL_TOP_H)
+                    .max_height(top_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1899,58 +1903,55 @@ impl Sentinel {
                         }
                         kv(ui, "累计上行", &human_bytes(app.total_up));
                         kv(ui, "累计下行", &human_bytes(app.total_down));
-
-                        ui.add_space(10.0);
-                        // 两个动作并排：拦截（可逆）/ 解除，关闭进程（不可逆，要点两次）。
-                        // 图标手画，不引 SVG 管线：只有三个形状，为它加 resvg 会把二进制抬大一截。
-                        ui.horizontal(|ui| {
-                            // 两个动作之间留一点气口，并用一条竖线分组；
-                            // 间距由 item_spacing 同时作用在竖线两侧。
-                            ui.spacing_mut().item_spacing.x = 11.0;
-                            let (label, icon, fg, hint) = if app.blocked {
-                                (
-                                    "解除拦截",
-                                    ActionIcon::Check,
-                                    theme::DIM,
-                                    "解除拦截，恢复这个应用的网络",
-                                )
-                            } else {
-                                (
-                                    "拦截",
-                                    ActionIcon::Ban,
-                                    theme::DANGER,
-                                    "断掉这个应用的全部网络（出站+入站，可解除）",
-                                )
-                            };
-                            if action_button(ui, icon, label, fg, hint) {
-                                block_req = true;
-                            }
-
-                            action_divider(ui);
-
-                            // 关闭进程：第一次点变成「确认关闭」，3 秒内再点才真发信号。
-                            // 杀进程不可逆，值一步误触的代价比多点一次大得多。
-                            let confirming = self
-                                .kill_confirm
-                                .as_ref()
-                                .map(|(k, t)| k == &app.key && *t > std::time::Instant::now())
-                                .unwrap_or(false);
-                            let (ktext, kfg) = if confirming {
-                                ("确认关闭", theme::DANGER)
-                            } else {
-                                ("关闭进程", theme::WARN)
-                            };
-                            if action_button(
-                                ui,
-                                ActionIcon::Power,
-                                ktext,
-                                kfg,
-                                "强制结束该应用的进程（不可撤销）",
-                            ) {
-                                kill_req = true;
-                            }
-                        });
                     }); // detail_top
+
+                // 动作固定在滚动区下方：即使当前进程的作用/警告很长，拦截和关闭也永远可见。
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 11.0;
+                    let (label, icon, fg, hint) = if app.blocked {
+                        (
+                            "解除拦截",
+                            ActionIcon::Check,
+                            theme::DIM,
+                            "解除拦截，恢复这个应用的网络",
+                        )
+                    } else {
+                        (
+                            "拦截",
+                            ActionIcon::Ban,
+                            theme::DANGER,
+                            "断掉这个应用的全部网络（出站+入站，可解除）",
+                        )
+                    };
+                    if action_button(ui, icon, label, fg, hint) {
+                        block_req = true;
+                    }
+
+                    action_divider(ui);
+
+                    // 关闭进程：第一次点变成「确认关闭」，3 秒内再点才真发信号。
+                    // 杀进程不可逆，值一步误触的代价比多点一次大得多。
+                    let confirming = self
+                        .kill_confirm
+                        .as_ref()
+                        .map(|(k, t)| k == &app.key && *t > std::time::Instant::now())
+                        .unwrap_or(false);
+                    let (ktext, kfg) = if confirming {
+                        ("确认关闭", theme::DANGER)
+                    } else {
+                        ("关闭进程", theme::WARN)
+                    };
+                    if action_button(
+                        ui,
+                        ActionIcon::Power,
+                        ktext,
+                        kfg,
+                        "强制结束该应用的进程（不可撤销）",
+                    ) {
+                        kill_req = true;
+                    }
+                });
 
                 ui.add_space(12.0);
                 ui.separator();
