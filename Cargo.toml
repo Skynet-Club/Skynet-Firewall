@@ -1,6 +1,6 @@
 ﻿[package]
 name = "skynet-firewall-windows"
-version = "0.3.15"
+version = "0.3.16"
 edition = "2021"
 license = "MIT"
 description = "天网哨兵 Windows 版 — 联网进程观测与按应用拦截"
@@ -48,6 +48,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
     "Win32_System_Rpc",
     "Win32_System_Services",
     "Win32_System_Threading",

@@ -61,6 +61,26 @@ pub struct Conn {
     pub domain: String,
 }
 
+/// 这一行是用户应用、Windows 服务，还是系统核心进程。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppKind {
+    #[default]
+    App,
+    Service,
+    System,
+}
+
+impl AppKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            AppKind::App => "应用",
+            AppKind::Service => "服务",
+            AppKind::System => "系统",
+        }
+    }
+}
+
 /// 一个应用（按可执行文件 + 用户归并，多进程算同一个应用）。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AppNet {
@@ -68,6 +88,9 @@ pub struct AppNet {
     pub key: String,
     pub name: String,
     pub exe: String,
+    /// 用户应用 / Windows 服务 / 系统核心进程。
+    #[serde(default)]
+    pub kind: AppKind,
     pub vendor: String,
     pub uid: u32,
     pub user: String,

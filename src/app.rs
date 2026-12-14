@@ -3,7 +3,7 @@
 //! 排版纪律（跟机库一致）：所有列定宽、数字右对齐、等宽字体。数值从 9 B/s 涨到
 //! 900 MB/s 时列不能动——否则整张表每秒都在抖，看着累还容易点错。
 
-use crate::model::{human_bytes, human_rate, AppNet, Cmd, Conn, Snapshot};
+use crate::model::{human_bytes, human_rate, AppKind, AppNet, Cmd, Conn, Snapshot};
 use crate::theme;
 use egui::{
     pos2, vec2, Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Layout, Margin, Pos2,
@@ -1597,7 +1597,9 @@ impl Sentinel {
                         ui.painter()
                             .circle_filled(pos2(x + 2.0, y), 2.6, theme::WARN);
                     }
-                    let name_x = if app.mine { x } else { x + 10.0 };
+                    let mut name_x = if app.mine { x } else { x + 10.0 };
+                    // 服务 / 应用 / 系统：类型徽标放在名字前面，名字列宽相应缩短。
+                    name_x += kind_badge(ui, app.kind, name_x, y) + 5.0;
                     // 监听敏感端口的应用名字用警示色，扫一眼就能挑出来
                     let has_risk = app
                         .listen_ports
@@ -1614,7 +1616,7 @@ impl Sentinel {
                         ui,
                         name_x,
                         y,
-                        C_NAME - 14.0,
+                        C_NAME - (name_x - x) - 6.0,
                         &app.name,
                         name_color,
                         false,
@@ -1784,13 +1786,53 @@ impl Sentinel {
                         });
                         ui.add_space(2.0);
                         let sub = format!("{} · {}", app.vendor, app.user);
-                        ui.add(
-                            egui::Label::new(RichText::new(&sub).size(11.0).color(theme::FAINT))
+                        ui.horizontal(|ui| {
+                            let (label, color) = kind_style(app.kind);
+                            egui::Frame::NONE
+                                .fill(color.gamma_multiply(0.16))
+                                .corner_radius(CornerRadius::same(3))
+                                .inner_margin(Margin::symmetric(5, 1))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(label).size(10.0).color(color));
+                                });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&sub).size(11.0).color(theme::FAINT),
+                                )
                                 .truncate(),
-                        )
-                        .on_hover_text(&sub);
-                        ui.add_space(10.0);
+                            )
+                            .on_hover_text(&sub);
+                        });
 
+                        // 系统服务/核心进程必须写清楚在干什么，避免“看着眼生就关掉”。
+                        let role = crate::procdesc::describe(&app.exe, app.kind);
+                        if !role.role.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("作用").size(10.5).color(theme::FAINT));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(role.role).size(10.5).color(theme::DIM),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        if let Some(warning) = role.warning {
+                            ui.add_space(4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("⚠ {warning}")).size(10.5).color(
+                                        if role.critical {
+                                            theme::DANGER
+                                        } else {
+                                            theme::WARN
+                                        },
+                                    ),
+                                )
+                                .wrap(),
+                            );
+                        }
+
+                        ui.add_space(10.0);
                         kv(ui, "可执行文件", &short_exe(&app.exe));
                         if !app.session.is_empty() {
                             kv(ui, "会话", &app.session);
@@ -2176,7 +2218,7 @@ fn header_row(ui: &mut Ui, wave_w: f32, sort: SortBy) -> Option<SortBy> {
     let mut clicked = None;
 
     for (label, w, right, col) in [
-        ("应用", C_NAME, false, Some(SortBy::Name)),
+        ("进程 / 服务", C_NAME, false, Some(SortBy::Name)),
         ("厂商", C_VENDOR, false, None),
         ("用户", C_USER, false, None),
         ("端口", C_PORT, false, None),
@@ -2242,6 +2284,33 @@ fn sort_mark(p: &egui::Painter, x: f32, y: f32, ascending: bool, color: Color32)
         vec![pos2(x, y - s), pos2(x + s, y + s), pos2(x + 2.0 * s, y - s)]
     };
     p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn kind_style(kind: AppKind) -> (&'static str, Color32) {
+    match kind {
+        AppKind::App => ("应用", theme::OK),
+        AppKind::Service => ("服务", theme::ACCENT),
+        AppKind::System => ("系统", theme::WARN),
+    }
+}
+
+/// 表格行里的紧凑类型徽标。返回它占用的宽度（含徽标本身）。
+fn kind_badge(ui: &Ui, kind: AppKind, x: f32, y: f32) -> f32 {
+    let (label, color) = kind_style(kind);
+    let font = FontId::proportional(9.0);
+    let tw = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), color)
+        .size()
+        .x;
+    let w = tw + 8.0;
+    let h = 14.0;
+    let rect = Rect::from_min_size(pos2(x, y - h * 0.5), vec2(w, h));
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(3), color.gamma_multiply(0.16));
+    p.text(rect.center(), Align2::CENTER_CENTER, label, font, color);
+    w
 }
 
 #[allow(clippy::too_many_arguments)]

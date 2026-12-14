@@ -18,6 +18,7 @@ pub mod ledger;
 pub mod mini;
 pub mod model;
 pub mod platform;
+pub mod procdesc;
 pub mod risk;
 pub mod service;
 pub mod theme;

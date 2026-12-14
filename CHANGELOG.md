@@ -1,5 +1,16 @@
 # 更新日志
 
+## 0.3.16
+
+- 列表列名从「应用」改为「进程 / 服务」。
+- 每行增加类型徽标：`应用` / `服务` / `系统`。
+  - 系统：System、[System Process]、smss、csrss、wininit、services、lsass、winlogon；
+  - 服务：其余 Session 0 进程；普通用户读不到 session 时按系统账户兜底；
+  - 应用：交互式用户会话。
+- 详情卡增加「作用」与风险提示，覆盖 svchost、services、lsass、csrss、spoolsv、
+  explorer、MsMpEng 等常见进程/服务；svchost 明确说明它会同时承载多个服务。
+- 同一 exe 同时有服务和用户实例时，类型取更强的那个（系统 > 服务 > 应用）。
+
 ## 0.3.15
 
 - 账户筛选改为单选：`全部 / 系统 / 用户 / 第三方`。

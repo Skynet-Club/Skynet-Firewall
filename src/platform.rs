@@ -28,7 +28,7 @@ pub mod windows {
 
     use super::Backend;
     use crate::firewall::Guard;
-    use crate::model::{AppNet, Conn, SecurityLevel, Snapshot};
+    use crate::model::{AppKind, AppNet, Conn, SecurityLevel, Snapshot};
     use std::collections::{HashMap, HashSet};
     use std::mem::size_of;
     use std::net::{Ipv4Addr, Ipv6Addr};
@@ -148,6 +148,62 @@ pub mod windows {
     /// 给关闭进程用：核对 pid 现在跑的还是不是我们要关的那个 exe（pid 会复用）。
     pub fn process_exe(pid: u32) -> Option<String> {
         full_exe(pid)
+    }
+
+    /// 进程所在会话。Session 0 是服务会话，≥1 是交互式用户会话。
+    pub fn process_session(pid: u32) -> Option<u32> {
+        use ::windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+        let mut session = 0u32;
+        unsafe { ProcessIdToSessionId(pid, &mut session) }.ok()?;
+        Some(session)
+    }
+
+    fn app_kind(exe: &str, session: Option<u32>, user: &str) -> AppKind {
+        let base = exe
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(exe)
+            .to_ascii_lowercase();
+        // 这几个是内核/会话/安全核心，不是普通服务；结束它们的后果比普通服务严重得多。
+        const CORE: &[&str] = &[
+            "system",
+            "[system process]",
+            "smss.exe",
+            "csrss.exe",
+            "wininit.exe",
+            "services.exe",
+            "lsass.exe",
+            "winlogon.exe",
+        ];
+        if CORE.contains(&base.as_str()) {
+            return AppKind::System;
+        }
+        if session == Some(0) {
+            return AppKind::Service;
+        }
+        // 普通用户读不到服务进程的 session/token 时，按账户兜底；
+        // 否则 --once 这类非管理员快照会把所有服务标成“应用”。
+        let u = user.to_ascii_lowercase();
+        let system_user = u.is_empty()
+            || u == "system"
+            || u.ends_with("\\system")
+            || u.contains("local service")
+            || u.contains("network service")
+            || u.starts_with("nt service\\")
+            || u.starts_with("nt authority\\");
+        if session.is_none() && system_user {
+            AppKind::Service
+        } else {
+            AppKind::App
+        }
+    }
+
+    fn kind_rank(kind: AppKind) -> u8 {
+        match kind {
+            AppKind::App => 0,
+            AppKind::Service => 1,
+            AppKind::System => 2,
+        }
     }
 
     impl Default for WindowsBackend {
@@ -1052,6 +1108,7 @@ pub mod windows {
             let mut exe_cache: HashMap<u32, String> = HashMap::new();
             let mut user_cache: HashMap<u32, String> = HashMap::new();
             let mut session_cache: HashMap<u32, String> = HashMap::new();
+            let mut session_id_cache: HashMap<u32, Option<u32>> = HashMap::new();
             let mut apps: HashMap<String, AppNet> = HashMap::new();
 
             for c in &obs {
@@ -1077,6 +1134,10 @@ pub mod windows {
                     .entry(c.pid)
                     .or_insert_with(|| session_of(c.pid, &table, &name))
                     .clone();
+                let session_id = *session_id_cache
+                    .entry(c.pid)
+                    .or_insert_with(|| process_session(c.pid));
+                let kind = app_kind(&exe, session_id, &user);
                 let key = format!("{exe}#0");
                 let totals = self.totals.entry(key.clone()).or_insert((0, 0));
                 totals.0 = totals.0.saturating_add(c.delta_up);
@@ -1091,6 +1152,7 @@ pub mod windows {
                     key: key.clone(),
                     name,
                     exe: exe.clone(),
+                    kind,
                     vendor,
                     uid: 0,
                     user: user.clone(),
@@ -1098,6 +1160,10 @@ pub mod windows {
                     session: session.clone(),
                     ..Default::default()
                 });
+                // 同一个 exe 可能既有服务实例又有用户实例；类型取更强的那个。
+                if kind_rank(kind) > kind_rank(entry.kind) {
+                    entry.kind = kind;
+                }
                 entry.conns += 1;
                 entry.up_bps += c.up_bps;
                 entry.down_bps += c.down_bps;
