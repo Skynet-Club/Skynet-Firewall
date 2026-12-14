@@ -1251,15 +1251,12 @@ impl Sentinel {
                 let risky_hint = if sensitive_apps == 0 {
                     String::new()
                 } else {
+                    let ports: Vec<u16> = risky.iter().map(|(p, _)| *p).collect();
                     format!(
-                        "本机 {} 个应用正在监听 {} 个敏感端口（不代表外网可达，入站是否放行取决于防火墙）：\n{}",
+                        "本机 {} 个应用正在监听 {} 个服务端口（不代表外网可达，入站是否放行取决于防火墙）：\n{}",
                         sensitive_apps,
                         risky.len(),
-                        risky
-                            .iter()
-                            .map(|(p, l)| format!("{p} · {l}"))
-                            .collect::<Vec<_>>()
-                            .join("\n")
+                        crate::risk::describe_grouped(&ports)
                     )
                 };
 
@@ -1297,7 +1294,7 @@ impl Sentinel {
                     ui.add_space(8.0);
                     filter_chip(ui, "有流量", &mut self.only_active);
                     if sensitive_apps > 0 {
-                        let label = format!("敏感应用 {}", sensitive_apps);
+                        let label = format!("服务端口 {}", sensitive_apps);
                         filter_chip_hint(ui, &label, &mut self.only_sensitive, Some(&risky_hint));
                     }
 
@@ -1885,22 +1882,21 @@ impl Sentinel {
                             };
                             kv(ui, "域名", &shown);
                         }
-                        let risky: Vec<String> = app
+                        let risky_ports: Vec<u16> = app
                             .listen_ports
                             .iter()
-                            .filter_map(|p| {
-                                crate::risk::high_risk_label(*p).map(|l| format!("{p} · {l}"))
-                            })
+                            .copied()
+                            .filter(|p| crate::risk::risk(*p).is_some())
                             .collect();
-                        if !risky.is_empty() {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("敏感端口").size(11.0).color(theme::DANGER));
-                                ui.label(
-                                    RichText::new(risky.join("、"))
-                                        .size(11.0)
-                                        .color(theme::DANGER),
-                                );
-                            });
+                        let grouped = crate::risk::describe_grouped(&risky_ports);
+                        if !grouped.is_empty() {
+                            ui.label(RichText::new("服务端口").size(11.0).color(theme::DANGER));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(grouped).size(10.5).color(theme::DANGER),
+                                )
+                                .wrap(),
+                            );
                         }
                         kv(ui, "累计上行", &human_bytes(app.total_up));
                         kv(ui, "累计下行", &human_bytes(app.total_down));
