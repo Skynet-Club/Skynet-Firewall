@@ -29,6 +29,10 @@ fn main() {
     }
 
     let result = match sub {
+        Some("run") => {
+            fwcore::service::install_panic_logger();
+            fwcore::service::run_dispatcher().map(|()| "服务已退出".to_string())
+        }
         Some("install") => fwcore::service::install().map(|()| "服务已安装并启动".to_string()),
         Some("upgrade") => (|| {
             let _ = fwcore::service::stop();
@@ -46,8 +50,8 @@ fn main() {
             Ok(None) => Ok("服务未安装".to_string()),
             Err(e) => Err(e),
         },
-        Some("run") => fwcore::service::run_dispatcher().map(|()| "服务已退出".to_string()),
         Some("console") => {
+            fwcore::service::install_panic_logger();
             println!("前台运行管道服务，Ctrl+C 结束");
             fwcore::service::run_console().map(|()| "服务已退出".to_string())
         }

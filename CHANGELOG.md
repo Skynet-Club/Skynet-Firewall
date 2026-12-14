@@ -1,5 +1,20 @@
 # 更新日志
 
+## 0.3.24
+
+- GUI 从 console 子系统改为 Windows 子系统：双击启动不再出现黑色终端窗口，
+  也不会在 Windows Terminal 里留下一个「天网哨兵」标签页。
+- `--ledger-*` 查询仍可用：只有带这类参数时才附着到父进程控制台。
+- 测试包改为把 `Skynet-Firewall.exe`、`fwservice.exe` 直接放在压缩包根目录，
+  不再藏在 `dist\` 子目录里。
+- 稳定性：
+  - 服务安装时配置 SCM 失败恢复动作（崩溃后 5s / 10s / 30s 自动重启），
+    Windows 11 家庭版同样适用。
+  - GUI 未处理异常会写 `%LOCALAPPDATA%\SkynetFirewall\gui-crash.log` 并弹窗提示；
+    服务异常写 `%ProgramData%\SkynetFirewall\service-crash.log`。
+  - 界面启动失败不再无声退出，会说明显卡/驱动排查方向。
+  - 明确支持 Windows 10 / 11 x64（含家庭版）。
+
 ## 0.3.23
 
 - 降低后台常驻内存：

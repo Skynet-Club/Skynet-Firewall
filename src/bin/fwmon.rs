@@ -1,22 +1,15 @@
 //! fwmon — 天网哨兵的主界面。普通用户身份运行，通过命名管道连接 SYSTEM 服务。
+#![windows_subsystem = "windows"]
 
 use fwcore::app::Sentinel;
 
 fn main() -> eframe::Result {
     // 账本查询模式：不开窗口、不抢单实例锁（账本文件普通用户读得到）。
+    attach_parent_console_for_ledger();
     if let Some(code) = ledger_cli() {
         std::process::exit(code);
     }
-
-    // GUI 是 console 子系统（这样 --ledger-* 还能在终端里看到输出）；
-    // 正常启动时把附带的控制台窗口藏掉，别让用户看到一个黑框。
-    unsafe {
-        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
-        let console = windows::Win32::System::Console::GetConsoleWindow();
-        if !console.0.is_null() {
-            let _ = ShowWindow(console, SW_HIDE);
-        }
-    }
+    install_gui_diagnostics();
 
     // 第二次双击叫回已有窗口，不再弹 UAC：GUI 永远不提权。
     if !fwcore::tray::claim_single_instance() {
@@ -63,8 +56,97 @@ fn main() -> eframe::Result {
         }),
     );
 
+    if let Err(e) = &result {
+        let msg = format!(
+            "界面启动失败：{e}\n\n请先更新显卡驱动再试；如果仍然失败，把下面的日志发给开发者。\n日志：{}",
+            crash_log_path().display()
+        );
+        write_crash_log(&format!("界面启动失败：{e}"));
+        show_error_box(&msg);
+    }
+
     fwcore::tray::release_single_instance();
     result
+}
+
+fn wants_ledger_cli() -> bool {
+    std::env::args().skip(1).any(|a| a.starts_with("--ledger"))
+}
+
+/// 崩溃时留日志并弹窗，避免 GUI（windows 子系统）无声闪退。
+fn install_gui_diagnostics() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = format!("天网哨兵遇到未处理的错误：{info}");
+        write_crash_log(&format!(
+            "{msg}\n{:?}",
+            std::backtrace::Backtrace::force_capture()
+        ));
+        show_error_box(&format!(
+            "{msg}\n\n崩溃日志：{}",
+            crash_log_path().display()
+        ));
+        default_hook(info);
+    }));
+}
+
+fn crash_log_path() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("SkynetFirewall")
+        .join("gui-crash.log")
+}
+
+fn write_crash_log(text: &str) {
+    use std::io::Write;
+
+    let path = crash_log_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "=== {ts} ===\n{text}\n");
+    }
+}
+
+fn show_error_box(text: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+    let text_w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let title_w: Vec<u16> = fwcore::APP_TITLE
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+/// GUI 走 windows 子系统，正常启动不会再带一个控制台窗口。
+/// 账本查询要从终端看输出，只有带 `--ledger-*` 时才附着到父进程的控制台。
+fn attach_parent_console_for_ledger() {
+    if !wants_ledger_cli() {
+        return;
+    }
+    use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
 }
 
 /// `Skynet-Firewall --ledger-top 24h` / `--ledger-tail 20`

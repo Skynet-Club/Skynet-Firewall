@@ -9,8 +9,13 @@
 - 一键阻断：按 **exe 路径** 断掉这个应用，不影响同终端里的其他程序
 - 阻断规则持久化：关掉界面、重启机器后规则还在，应用一出现就自动拦住
 
-> 版本：0.3.23。观测与按应用阻断（WFP）可用，GUI 不再提权；
+> 版本：0.3.24。观测与按应用阻断（WFP）可用，GUI 不再提权；
 > 自动入站端口防护（Linux 版的三档安全级别）还没做。
+>
+> 支持 Windows 10 / Windows 11 x64（含家庭版）。GUI 以普通用户运行，
+> 只有安装/卸载服务需要一次管理员权限；启动 GUI 不会带控制台窗口。
+> 崩溃日志：GUI 在 `%LOCALAPPDATA%\SkynetFirewall\gui-crash.log`，
+> 服务在 `%ProgramData%\SkynetFirewall\service-crash.log`。
 
 ---
 
