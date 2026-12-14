@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.3.21
+
+- 应用图标换成 `Pictures/1x/skynet-firewallAsset-1.png`。
+- 标题栏和任务栏窗口图标使用 256px 版本；托盘使用 64px 版本。
+- 新增 `assets/icon-256.png`；`assets/icon-64.png` 由原图重新采样。
+
 ## 0.3.20
 
 - 端口预警从一张平铺的“敏感端口”表改成四类：

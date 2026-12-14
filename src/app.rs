@@ -2172,11 +2172,11 @@ impl eframe::App for Sentinel {
 /// 用 64×64 的 PNG 而不是 16×16：这块屏幕是 2 倍缩放，17px 的点位实际要 34 像素。
 /// 图标本身是矢量，重新导出只要 `rsvg-convert -w 64 -h 64` 一条命令。
 fn load_app_icon(ctx: &egui::Context) -> egui::TextureHandle {
-    const PNG: &[u8] = include_bytes!("../assets/icon-64.png");
+    const PNG: &[u8] = include_bytes!("../assets/icon-256.png");
 
     // 解码失败不能让整个界面起不来：画个空占位就行。
     let img = decode_icon(PNG)
-        .unwrap_or_else(|| egui::ColorImage::filled([64, 64], egui::Color32::TRANSPARENT));
+        .unwrap_or_else(|| egui::ColorImage::filled([256, 256], egui::Color32::TRANSPARENT));
     ctx.load_texture("app-icon", img, egui::TextureOptions::LINEAR)
 }
 

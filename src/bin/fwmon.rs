@@ -24,16 +24,21 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1180.0, 720.0])
+        .with_min_inner_size([980.0, 520.0])
+        .with_title("天网哨兵 · Skynet.Club")
+        // 自己画标题栏：只有这样才能把外链图标放进标题那一行。
+        // 代价是拖动、最小化/最大化/关闭都得自己实现（见 app::title_bar）。
+        .with_decorations(false);
+    // 任务栏/Alt-Tab 的窗口图标也从同一张 256px 图来。
+    if let Some(icon) = fwcore::theme::window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
         // 显式指定 glow：默认（wgpu）在多 viewport 下会 panic（字体图集越界）
         renderer: eframe::Renderer::Glow,
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 720.0])
-            .with_min_inner_size([980.0, 520.0])
-            .with_title("天网哨兵 · Skynet.Club")
-            // 自己画标题栏：只有这样才能把外链图标放进标题那一行。
-            // 代价是拖动、最小化/最大化/关闭都得自己实现（见 app::title_bar）。
-            .with_decorations(false),
+        viewport,
         ..Default::default()
     };
 

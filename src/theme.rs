@@ -133,3 +133,26 @@ fn install_fonts(ctx: &Context) {
     }
     ctx.set_fonts(fonts);
 }
+
+/// 窗口/任务栏图标。用 256px 原图，系统按 DPI 缩小；托盘另外用 64px。
+pub fn window_icon() -> Option<egui::IconData> {
+    const PNG: &[u8] = include_bytes!("../assets/icon-256.png");
+    let mut decoder = png::Decoder::new(PNG);
+    decoder.set_transformations(
+        png::Transformations::normalize_to_color8() | png::Transformations::ALPHA,
+    );
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let (w, h) = (info.width, info.height);
+    let len = info.buffer_size();
+    if w == 0 || h == 0 || len != (w as usize) * (h as usize) * 4 {
+        return None;
+    }
+    buf.truncate(len);
+    Some(egui::IconData {
+        rgba: buf,
+        width: w,
+        height: h,
+    })
+}
