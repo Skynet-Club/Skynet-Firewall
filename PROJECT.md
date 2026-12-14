@@ -1,7 +1,7 @@
 ﻿# 天网哨兵 / Windows 版
 
 - 仓库目录：`skynet-firewall-for-Windows`
-- 当前版本：0.3.21
+- 当前版本：0.3.22
 - 起点：从 `D:\skynet\skynet-firewall`（Linux 版 1.0.76 / Windows M1 演示分支）剥离
 - 构建目标：`x86_64-pc-windows-msvc`
 
