@@ -70,14 +70,14 @@ enum SortBy {
 
 /// 按进程账户筛选。账户口径比厂商更客观：
 /// SYSTEM / LOCAL SERVICE / NETWORK SERVICE / NT SERVICE\* 算系统，
-/// 当前登录用户算用户，其余账户算第三方。
+/// 当前登录用户算用户，其余非系统进程算应用。
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 enum OwnerFilter {
     #[default]
     All,
     System,
     User,
-    Third,
+    App,
 }
 
 impl OwnerFilter {
@@ -86,7 +86,8 @@ impl OwnerFilter {
             OwnerFilter::All => true,
             OwnerFilter::System => is_system_account(&a.user),
             OwnerFilter::User => a.mine,
-            OwnerFilter::Third => !a.mine && !is_system_account(&a.user),
+            // 应用 = 所有非系统进程（当前用户和其他用户的应用都算）。
+            OwnerFilter::App => !is_system_account(&a.user),
         }
     }
 }
@@ -146,7 +147,7 @@ pub struct Sentinel {
     query: String,
     /// 只显示当前有流量的（速率 > 0）
     only_active: bool,
-    /// 按进程账户筛选：全部 / 系统 / 用户 / 第三方
+    /// 按进程账户筛选：全部 / 系统 / 用户 / 应用
     owner: OwnerFilter,
     /// 只显示正在监听敏感端口的应用
     only_sensitive: bool,
@@ -1276,13 +1277,13 @@ impl Sentinel {
                             .desired_width(170.0)
                             .font(egui::TextStyle::Body),
                     );
-                    // 账户筛选是单选：全部 / 系统 / 用户 / 第三方
+                    // 账户筛选是单选：全部 / 系统 / 用户 / 应用
                     let mut picked_owner = None;
                     for (label, value) in [
                         ("全部", OwnerFilter::All),
                         ("系统", OwnerFilter::System),
                         ("用户", OwnerFilter::User),
-                        ("第三方", OwnerFilter::Third),
+                        ("应用", OwnerFilter::App),
                     ] {
                         if choice_chip(ui, label, self.owner == value) {
                             picked_owner = Some(value);
@@ -3742,15 +3743,16 @@ mod tests {
         a.down_bps = 100.0;
         assert!(matches_filter(&a, "", true, OwnerFilter::All));
 
-        // 当前用户 = 用户；其他非系统账户 = 第三方
+        // 当前用户 = 用户；非系统进程 = 应用
         assert!(matches_filter(&a, "", false, OwnerFilter::User));
-        assert!(!matches_filter(&a, "", false, OwnerFilter::Third));
+        // 应用 = 非系统账户；当前用户的应用也算应用。
+        assert!(matches_filter(&a, "", false, OwnerFilter::App));
         a.mine = false;
         assert!(!matches_filter(&a, "", false, OwnerFilter::User));
-        assert!(matches_filter(&a, "", false, OwnerFilter::Third));
+        assert!(matches_filter(&a, "", false, OwnerFilter::App));
         a.user = "SYSTEM".into();
         assert!(matches_filter(&a, "", false, OwnerFilter::System));
-        assert!(!matches_filter(&a, "", false, OwnerFilter::Third));
+        assert!(!matches_filter(&a, "", false, OwnerFilter::App));
     }
 
     /// 排序方向：点 ↑ 按上行排、点 ↓ 按下行排，两条连接的结果必须不一样。

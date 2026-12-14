@@ -2375,7 +2375,7 @@ dependencies = [
 
 [[package]]
 name = "skynet-firewall-windows"
-version = "0.3.18"
+version = "0.3.19"
 dependencies = [
  "eframe",
  "egui",
