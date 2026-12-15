@@ -1301,6 +1301,39 @@ pub mod windows {
     }
 }
 
+/// 火柴盒模式：去掉 Windows 11 的圆角和灰色 DWM 边框，让窗口就是一块纯黑。
+/// 退出火柴盒时恢复默认；Win10 不支持这些属性，调用失败直接忽略。
+pub fn set_mini_window_chrome(hwnd: isize, mini: bool) {
+    use ::windows::Win32::Foundation::HWND;
+    use ::windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND,
+        DWM_WINDOW_CORNER_PREFERENCE,
+    };
+
+    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+    let (border, corner) = if mini {
+        (DWMWA_COLOR_NONE, DWMWCP_DONOTROUND)
+    } else {
+        (DWMWA_COLOR_DEFAULT, DWMWCP_DEFAULT)
+    };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border as *const u32 as *const core::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let corner: DWM_WINDOW_CORNER_PREFERENCE = corner;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const DWM_WINDOW_CORNER_PREFERENCE as *const core::ffi::c_void,
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+    }
+}
+
 /// 把当前进程的工作集还给系统。隐藏到托盘后调用：GUI 只剩数据轮询，
 /// 没必要继续把字体/GPU 页面压在物理内存里。
 pub fn trim_working_set() {

@@ -209,6 +209,8 @@ pub struct Sentinel {
     /// 为什么要隔一帧：egui-winit 处理 `StartDrag` 时有 `window.has_focus()` 前提，
     /// 而图钉（置顶）打开后窗口往往不在焦点上；先发 `Focus`，下一帧它才真的开始拖。
     mini_drag_pending: bool,
+    /// DWM 边框/圆角当前是否已经是火柴盒样式；只在进出火柴盒时改一次。
+    mini_chrome_applied: bool,
     /// 每个应用「最近 60 秒新建了多少连接」的滚动窗口。
     /// 单看一秒抖动太大（一次请求要连 4 个地址就是 4），一分钟窗口才读得出趋势。
     conn_rings: std::collections::HashMap<String, crate::model::ConnRing>,
@@ -335,6 +337,7 @@ impl Sentinel {
             mini_pinned: true,
             mini_pos: None,
             mini_drag_pending: false,
+            mini_chrome_applied: false,
         }
     }
 
@@ -385,6 +388,7 @@ impl Sentinel {
             mini_pinned: true,
             mini_pos: None,
             mini_drag_pending: false,
+            mini_chrome_applied: false,
         }
     }
 
@@ -650,6 +654,18 @@ impl Sentinel {
         self.rate_order.clear();
         self.total = Wave::default();
         crate::platform::trim_working_set();
+    }
+
+    /// 火柴盒进出时切换 DWM 边框/圆角；只在状态变化时调用一次。
+    fn sync_mini_chrome(&mut self, frame: &eframe::Frame) {
+        if self.mini_chrome_applied == self.mini_mode {
+            return;
+        }
+        let Some(hwnd) = native_hwnd(frame) else {
+            return;
+        };
+        crate::platform::set_mini_window_chrome(hwnd, self.mini_mode);
+        self.mini_chrome_applied = self.mini_mode;
     }
 
     fn handle_tray(&mut self, ctx: &egui::Context) {
@@ -2116,8 +2132,18 @@ fn hide_to_tray(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
 }
 
+/// 取当前原生窗口的 HWND（Windows 专用）。测试环境拿不到就返回 None。
+fn native_hwnd(frame: &eframe::Frame) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match frame.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
+    }
+}
+
 impl eframe::App for Sentinel {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        self.sync_mini_chrome(frame);
         if let Some(at) = self.qa_box_at {
             if std::time::Instant::now() >= at {
                 self.qa_box_at = None;

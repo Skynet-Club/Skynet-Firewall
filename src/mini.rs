@@ -27,7 +27,7 @@ const ICON_GAP: f32 = 4.0;
 /// 两套色板混在一起会互相削味道。
 mod mx {
     use egui::Color32;
-    pub const BG: Color32 = Color32::from_rgb(0x06, 0x08, 0x06);
+    pub const BG: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
     pub const BORDER: Color32 = Color32::from_rgb(0x1b, 0x3d, 0x24);
     /// 主数字：磷光绿
     pub const PRIMARY: Color32 = Color32::from_rgb(0x00, 0xff, 0x6a);

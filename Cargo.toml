@@ -1,6 +1,6 @@
 ﻿[package]
 name = "skynet-firewall-windows"
-version = "0.3.25"
+version = "0.3.26"
 edition = "2021"
 license = "MIT"
 description = "天网哨兵 Windows 版 — 联网进程观测与按应用拦截"
@@ -27,6 +27,7 @@ egui = "0.36"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 png = "0.17"
+raw-window-handle = "0.6"
 
 [build-dependencies]
 winresource = "0.1"
@@ -41,6 +42,7 @@ windows-sys = { version = "0.61", features = [
 windows = { version = "0.62", features = [
     "Wdk_NetworkManagement_WindowsFilteringPlatform",
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_WindowsFilteringPlatform",
     "Win32_Networking_WinSock",

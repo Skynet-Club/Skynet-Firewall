@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.3.26
+
+- 火柴盒模式去掉 Windows 11 的圆角和灰色 DWM 边框（`DWMWA_BORDER_COLOR = NONE`、
+  `DWMWA_WINDOW_CORNER_PREFERENCE = DONOTROUND`），背景改为纯黑。
+- 弹回大窗时恢复默认边框和圆角。
+
 ## 0.3.25
 
 - 新增 `assets/skynet.ico`（16–256px 多尺寸），通过 `build.rs` 编译进 exe 的
