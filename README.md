@@ -193,3 +193,7 @@ cargo build --release
 5. ETW 短连接事件；
 6. 域名归因（ETW DNS / TLS SNI）；
 7. 安装包与代码签名。
+
+## 许可
+
+MIT，见 [`LICENSE`](LICENSE)。
