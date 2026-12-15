@@ -1,5 +1,11 @@
 # 更新日志
 
+## 0.3.27
+
+- 火柴盒模式隐藏任务栏按钮和 Alt-Tab 项（`WS_EX_TOOLWINDOW`，去掉
+  `WS_EX_APPWINDOW`）：主窗口视为最小化到托盘，桌面上只保留 208×88 火柴盒。
+- 托盘图标保留；弹回大窗时恢复任务栏按钮。
+
 ## 0.3.26
 
 - 火柴盒模式去掉 Windows 11 的圆角和灰色 DWM 边框（`DWMWA_BORDER_COLOR = NONE`、

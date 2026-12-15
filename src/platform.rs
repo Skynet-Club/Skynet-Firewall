@@ -1332,6 +1332,39 @@ pub fn set_mini_window_chrome(hwnd: isize, mini: bool) {
             std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
     }
+
+    // 火柴盒只留桌面浮窗和托盘入口：用 TOOLWINDOW 把任务栏按钮（以及
+    // Alt-Tab 项）拿掉；弹回大窗时恢复 APPWINDOW。
+    use ::windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, WS_EX_APPWINDOW,
+        WS_EX_TOOLWINDOW,
+    };
+    let app = WS_EX_APPWINDOW.0 as isize;
+    let tool = WS_EX_TOOLWINDOW.0 as isize;
+    unsafe {
+        let mut style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        style = if mini {
+            (style & !app) | tool
+        } else {
+            (style & !tool) | app
+        };
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_NOZORDER
+                | SWP_NOOWNERZORDER
+                | SWP_NOACTIVATE
+                | SWP_FRAMECHANGED,
+        );
+    }
 }
 
 /// 把当前进程的工作集还给系统。隐藏到托盘后调用：GUI 只剩数据轮询，
