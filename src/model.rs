@@ -125,6 +125,61 @@ impl AppNet {
     }
 }
 
+/// 传感器类型
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SensorKind {
+    #[default]
+    Camera,
+    Microphone,
+    Location,
+    Accelerometer,
+}
+
+impl SensorKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SensorKind::Camera => "摄像头",
+            SensorKind::Microphone => "麦克风",
+            SensorKind::Location => "位置服务",
+            SensorKind::Accelerometer => "加速度传感器",
+        }
+    }
+}
+
+/// 一次敏感能力使用记录（来自 ConsentStore；只保留最近一次会话）
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SensorUsage {
+    pub kind: SensorKind,
+    /// 应用显示名（优先从当前进程表/文件版本信息取）
+    pub app_name: String,
+    pub exe: String,
+    pub publisher: String,
+    pub user: String,
+    /// 当前匹配到的进程（多进程时取第一个）
+    #[serde(default)]
+    pub pid: Option<i32>,
+    pub active: bool,
+    pub started_at: u64,
+    #[serde(default)]
+    pub stopped_at: Option<u64>,
+    /// "registry" | "etw"
+    #[serde(default)]
+    pub source: String,
+    /// 稳定键，便于界面排序/去重
+    #[serde(default)]
+    pub key: String,
+}
+
+/// 本机传感器设备存在性
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SensorDevice {
+    pub kind: SensorKind,
+    pub present: bool,
+    #[serde(default)]
+    pub name: String,
+}
+
 /// helper 每秒发一份。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Snapshot {
@@ -153,6 +208,12 @@ pub struct Snapshot {
     /// 最近一次拦截操作的结果（成功也报一句）。helper 是管理员，
     /// 它失败的原因界面看不到，必须走这条通道回传，否则用户点了没反应。
     pub notice: Option<String>,
+    /// 传感器最近使用记录（0.4.0 起；旧服务不填时为默认空）
+    #[serde(default)]
+    pub sensors: Vec<SensorUsage>,
+    /// 传感器设备清单
+    #[serde(default)]
+    pub sensor_devices: Vec<SensorDevice>,
 }
 
 /// 界面 → helper 的命令。

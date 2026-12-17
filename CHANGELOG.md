@@ -1,5 +1,18 @@
 # 更新日志
 
+## 0.4.0
+
+- 新增传感器观测（第一阶段）：
+  - 服务以 LocalSystem 读取所有已登录用户的
+    `CapabilityAccessManager\ConsentStore` 中 `webcam`、`microphone`、`location` 记录；
+  - 解析 `NonPackaged` 编码路径，结合存活进程判断是否正在使用（处理 `Stop=0` 残留）；
+  - `Snapshot` 新增 `sensors` / `sensor_devices` 字段，旧客户端兼容；
+  - GUI 标题栏新增“网络 / 传感器”视图切换，传感器页显示摄像头、麦克风、位置服务
+    的使用应用、发布者、PID、用户、持续/最近使用时间；
+  - 加速度传感器检测设备存在性（用户态不按应用归因）；位置服务明确提示可能是
+    Wi-Fi/IP 定位而非 GPS；
+  - `fwservice --once` 也会附带传感器快照，便于命令行核对。
+
 ## 0.3.27
 
 - 火柴盒模式隐藏任务栏按钮和 Alt-Tab 项（`WS_EX_TOOLWINDOW`，去掉

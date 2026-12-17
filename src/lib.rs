@@ -20,6 +20,7 @@ pub mod model;
 pub mod platform;
 pub mod procdesc;
 pub mod risk;
+pub mod sensors;
 pub mod service;
 pub mod theme;
 pub mod tray;

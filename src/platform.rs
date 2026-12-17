@@ -746,7 +746,7 @@ pub mod windows {
         }
     }
 
-    fn vendor_of(exe: &str) -> String {
+    pub(crate) fn vendor_of(exe: &str) -> String {
         let base = exe.rsplit('\\').next().unwrap_or(exe).to_ascii_lowercase();
         const KNOWN: &[(&str, &str)] = &[
             ("chrome.exe", "Google"),

@@ -6,6 +6,7 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/skynet.ico");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
     let mut res = winresource::WindowsResource::new();
     res.set_icon("assets/skynet.ico");

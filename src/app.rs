@@ -68,6 +68,14 @@ enum SortBy {
     Rate,
 }
 
+/// 主视图：网络页 / 传感器页。
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum ViewKind {
+    #[default]
+    Network,
+    Sensors,
+}
+
 /// 按进程账户筛选。账户口径比厂商更客观：
 /// SYSTEM / LOCAL SERVICE / NETWORK SERVICE / NT SERVICE\* 算系统，
 /// 当前登录用户算用户，其余非系统进程算应用。
@@ -133,6 +141,8 @@ fn wave_width(avail: f32) -> f32 {
 pub struct Sentinel {
     helper: Option<Helper>,
     snap: Snapshot,
+    /// 当前主视图：网络页 / 传感器页
+    view: ViewKind,
     waves: HashMap<String, Wave>,
     selected: Option<String>,
     status: String,
@@ -286,10 +296,16 @@ impl Sentinel {
             .is_none()
             .then(|| std::time::Instant::now() + Duration::from_secs(1));
         let snap = Snapshot::default();
+        let start_view = if std::env::var("FWMON_QA_VIEW").ok().as_deref() == Some("sensors") {
+            ViewKind::Sensors
+        } else {
+            ViewKind::Network
+        };
         Self {
             pinned,
             helper,
             snap,
+            view: start_view,
             waves: HashMap::new(),
             selected: None,
             status,
@@ -347,6 +363,7 @@ impl Sentinel {
         Self {
             helper: None,
             snap,
+            view: ViewKind::Network,
             waves: HashMap::new(),
             selected: None,
             status: String::new(),
@@ -752,12 +769,17 @@ impl Sentinel {
         }
         self.handle_keys(ui);
         self.title_bar(ui);
-        self.top_bar(ui);
-        self.bottom_bar(ui);
-        self.detail(ui);
-        egui::CentralPanel::no_frame()
-            .frame(Frame::NONE.fill(theme::BG))
-            .show(ui, |ui| self.table(ui));
+        if self.view == ViewKind::Sensors {
+            self.bottom_bar(ui);
+            self.sensors_view(ui);
+        } else {
+            self.top_bar(ui);
+            self.bottom_bar(ui);
+            self.detail(ui);
+            egui::CentralPanel::no_frame()
+                .frame(Frame::NONE.fill(theme::BG))
+                .show(ui, |ui| self.table(ui));
+        }
         // 放在最后：这层拖拽把手要盖在内容之上才收得到边缘的按下
         self.resize_edges(ui);
         // 灯在闪时 20fps 就够（380ms 的脉冲不会跳格）；不闪时 1fps——
@@ -1216,6 +1238,15 @@ impl Sentinel {
                         crate::platform::open_url("https://skynet.club");
                     }
 
+                    ui.add_space(18.0);
+                    if choice_chip(ui, "网络", self.view == ViewKind::Network) {
+                        self.view = ViewKind::Network;
+                    }
+                    ui.add_space(4.0);
+                    if choice_chip(ui, "传感器", self.view == ViewKind::Sensors) {
+                        self.view = ViewKind::Sensors;
+                    }
+
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if win_button(ui, WinBtn::Close) {
                             // 交给 close_action 决定：有托盘就收起（服务连接不动），
@@ -1235,6 +1266,54 @@ impl Sentinel {
                         }
                     });
                 });
+            });
+    }
+
+    fn sensors_view(&mut self, ui: &mut Ui) {
+        let snap = &self.snap;
+        let now = crate::model::now_unix();
+        let active_total = snap.sensors.iter().filter(|s| s.active).count();
+        egui::CentralPanel::no_frame()
+            .frame(
+                Frame::NONE
+                    .fill(theme::BG)
+                    .inner_margin(Margin::symmetric(14, 10)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("传感器活动").size(15.0).color(theme::TEXT));
+                    ui.add_space(8.0);
+                    let (txt, color) = if active_total > 0 {
+                        (format!("{active_total} 个正在使用"), theme::WARN)
+                    } else if snap.sensors.is_empty() {
+                        ("未检测到使用记录".to_string(), theme::FAINT)
+                    } else {
+                        ("当前没有应用在用".to_string(), theme::OK)
+                    };
+                    ui.label(RichText::new(txt).size(11.0).color(color));
+                });
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(
+                        "数据源：CapabilityAccessManager ConsentStore（只记录最近一次使用）",
+                    )
+                    .size(10.0)
+                    .color(theme::FAINT),
+                );
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        sensor_card(ui, crate::model::SensorKind::Camera, snap, now);
+                        ui.add_space(8.0);
+                        sensor_card(ui, crate::model::SensorKind::Microphone, snap, now);
+                        ui.add_space(8.0);
+                        sensor_card(ui, crate::model::SensorKind::Location, snap, now);
+                        ui.add_space(8.0);
+                        accelerometer_card(ui, snap);
+                    });
             });
     }
 
@@ -2910,6 +2989,150 @@ fn matches_filter(a: &AppNet, q: &str, only_active: bool, owner: OwnerFilter) ->
 
 /// 顶栏的小筛选开关。选中态用亮底，跟普通按钮区分得开。
 /// 单选 chip：一组里永远有一个选中，点击只切换、不会取消。
+fn sensor_card(ui: &mut Ui, kind: crate::model::SensorKind, snap: &Snapshot, now: u64) {
+    use crate::model::SensorKind;
+    let entries: Vec<_> = snap.sensors.iter().filter(|s| s.kind == kind).collect();
+    let any_active = entries.iter().any(|s| s.active);
+    Frame::NONE
+        .fill(theme::DOCK)
+        .stroke(Stroke::new(1.0, theme::SEP))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(kind.label()).size(13.0).color(theme::TEXT));
+                ui.add_space(6.0);
+                let (badge, color) = if any_active {
+                    ("使用中", theme::DANGER)
+                } else if entries.is_empty() {
+                    ("无记录", theme::FAINT)
+                } else {
+                    ("最近使用", theme::FAINT)
+                };
+                ui.label(RichText::new(badge).size(10.0).color(color));
+                if kind == SensorKind::Location {
+                    ui.label(
+                        RichText::new("可能是 Wi-Fi/IP 定位，不一定是 GPS")
+                            .size(10.0)
+                            .color(theme::FAINT),
+                    );
+                }
+            });
+            if entries.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("没有检测到应用使用记录")
+                        .size(11.0)
+                        .color(theme::FAINT),
+                );
+                return;
+            }
+            ui.add_space(4.0);
+            for u in entries.iter().take(12) {
+                ui.horizontal(|ui| {
+                    let dot = if u.active {
+                        theme::DANGER
+                    } else {
+                        theme::FAINT
+                    };
+                    ui.label(RichText::new("●").size(8.0).color(dot));
+                    ui.label(
+                        RichText::new(if u.app_name.is_empty() {
+                            "未知应用"
+                        } else {
+                            &u.app_name
+                        })
+                        .size(12.0)
+                        .color(theme::TEXT),
+                    );
+                    if !u.publisher.is_empty() {
+                        ui.label(RichText::new(&u.publisher).size(10.0).color(theme::FAINT));
+                    }
+                    if let Some(pid) = u.pid {
+                        ui.label(
+                            RichText::new(format!("PID {pid}"))
+                                .size(10.0)
+                                .color(theme::FAINT),
+                        );
+                    }
+                    if !u.user.is_empty() {
+                        ui.label(RichText::new(&u.user).size(10.0).color(theme::FAINT));
+                    }
+                    let text = if u.active {
+                        format!("持续 {}", fmt_duration(now.saturating_sub(u.started_at)))
+                    } else if let Some(stop) = u.stopped_at {
+                        let dur = stop.saturating_sub(u.started_at);
+                        format!(
+                            "{}前 · 持续 {}",
+                            fmt_duration(now.saturating_sub(stop)),
+                            fmt_duration(dur)
+                        )
+                    } else {
+                        format!("{}前", fmt_duration(now.saturating_sub(u.started_at)))
+                    };
+                    ui.label(RichText::new(text).size(10.0).color(if u.active {
+                        theme::WARN
+                    } else {
+                        theme::FAINT
+                    }));
+                });
+                if !u.exe.is_empty() {
+                    ui.add_space(1.0);
+                    ui.label(
+                        RichText::new(fit_text(&u.exe, ui.available_width(), 10.0))
+                            .size(10.0)
+                            .color(theme::FAINT),
+                    );
+                }
+                ui.add_space(4.0);
+            }
+        });
+}
+
+fn accelerometer_card(ui: &mut Ui, snap: &Snapshot) {
+    use crate::model::SensorKind;
+    let dev = snap
+        .sensor_devices
+        .iter()
+        .find(|d| d.kind == SensorKind::Accelerometer);
+    Frame::NONE
+        .fill(theme::DOCK)
+        .stroke(Stroke::new(1.0, theme::SEP))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(SensorKind::Accelerometer.label())
+                        .size(13.0)
+                        .color(theme::TEXT),
+                );
+                ui.add_space(6.0);
+                let (txt, color) = match dev {
+                    Some(d) if d.present => (d.name.clone(), theme::OK),
+                    Some(_) => ("未检测到设备".to_string(), theme::FAINT),
+                    None => ("未检测到设备".to_string(), theme::FAINT),
+                };
+                ui.label(RichText::new(txt).size(10.0).color(color));
+                ui.label(
+                    RichText::new("用户态只显示设备是否可用，不按应用归因")
+                        .size(10.0)
+                        .color(theme::FAINT),
+                );
+            });
+        });
+}
+
+fn fmt_duration(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} 秒")
+    } else if secs < 3600 {
+        format!("{} 分 {} 秒", secs / 60, secs % 60)
+    } else {
+        format!("{} 小时 {} 分", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
 fn choice_chip(ui: &mut Ui, label: &str, selected: bool) -> bool {
     let (fg, fill) = if selected {
         (theme::TEXT, theme::ROW_SEL)
@@ -3214,6 +3437,8 @@ mod tests {
             high_risk_guard: true,
             rule_count: 0,
             notice: None,
+            sensors: Vec::new(),
+            sensor_devices: Vec::new(),
         }
     }
 

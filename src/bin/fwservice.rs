@@ -97,5 +97,8 @@ fn once() -> Result<String, String> {
     if let Some(note) = be.take_note() {
         snap.notice = Some(note);
     }
+    let (sensors, devices) = fwcore::sensors::collect(&snap);
+    snap.sensors = sensors;
+    snap.sensor_devices = devices;
     serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())
 }

@@ -305,6 +305,9 @@ fn serve_client(pipe: HANDLE, backend: &mut WindowsBackend) {
         if last_send.elapsed() >= Duration::from_millis(500) {
             let mut snap = backend.snapshot(0);
             snap.ts = now_unix();
+            let (sensors, sensor_devices) = crate::sensors::collect(&snap);
+            snap.sensors = sensors;
+            snap.sensor_devices = sensor_devices;
 
             let deltas = crate::ledger::flow_deltas(&mut prev_totals, &snap.apps);
             if prev_totals.len() > 64 {
