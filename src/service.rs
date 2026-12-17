@@ -325,6 +325,8 @@ fn serve_client(pipe: HANDLE, backend: &mut WindowsBackend) {
             snap.consent = privacy.pending().cloned();
             snap.evidence_active = privacy.evidence_active();
             snap.evidence_label = privacy.evidence_label();
+            snap.evidence_target = privacy.evidence_target();
+            snap.evidence_session_dir = privacy.evidence_session_dir();
 
             let deltas = crate::ledger::flow_deltas(&mut prev_totals, &snap.apps);
             if prev_totals.len() > 64 {
@@ -536,6 +538,17 @@ fn handle_cmd(
                 String::new(),
                 true,
                 "已停止定向取证".to_string(),
+            )
+        }
+        Cmd::EvidenceDir { path } => {
+            let actions = privacy.set_evidence_dir(path.clone(), now_unix(), last);
+            apply_privacy_actions(actions, backend, ledger, None);
+            (
+                "evidence_dir",
+                path,
+                String::new(),
+                true,
+                "取证保存目录已设置".to_string(),
             )
         }
         // 服务模式下 GUI 关闭不应该解除防护；规则留给服务继续执行。

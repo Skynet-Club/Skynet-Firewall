@@ -35,6 +35,8 @@ struct RulesFile {
     allow: Vec<String>,
     #[serde(default)]
     deny: Vec<String>,
+    #[serde(default)]
+    evidence_dir: Option<String>,
 }
 
 struct Watch {
@@ -56,6 +58,7 @@ pub struct PrivacyGuard {
     data_dir: PathBuf,
     allow: HashSet<String>,
     deny: HashSet<String>,
+    custom_evidence_dir: Option<String>,
     pending: Option<ConsentPrompt>,
     prompt_created_at: u64,
     next_id: u64,
@@ -79,6 +82,7 @@ impl PrivacyGuard {
             data_dir,
             allow: file.allow.into_iter().collect(),
             deny: file.deny.into_iter().collect(),
+            custom_evidence_dir: file.evidence_dir.filter(|s| !s.trim().is_empty()),
             pending: None,
             prompt_created_at: 0,
             next_id: (crate::model::now_unix() % 1_000_000) + 1,
@@ -105,6 +109,66 @@ impl PrivacyGuard {
             .unwrap_or_default()
     }
 
+    pub fn evidence_root(&self) -> PathBuf {
+        self.custom_evidence_dir
+            .as_ref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.data_dir.join("evidence"))
+    }
+
+    pub fn evidence_dir_display(&self) -> String {
+        self.evidence_root().display().to_string()
+    }
+
+    pub fn evidence_target(&self) -> String {
+        self.evidence
+            .as_ref()
+            .map(|e| e.app_key.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn evidence_session_dir(&self) -> String {
+        self.evidence
+            .as_ref()
+            .map(|e| e.dir.display().to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn set_evidence_dir(
+        &mut self,
+        path: String,
+        now: u64,
+        snap: &Snapshot,
+    ) -> Vec<PrivacyAction> {
+        let mut actions = Vec::new();
+        let trimmed = path.trim().trim_matches('"').to_string();
+        self.custom_evidence_dir = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+        self.save_rules();
+        let dir_display = self.evidence_dir_display();
+        if let Some(p) = self.pending.as_mut() {
+            p.evidence_dir = dir_display;
+        }
+        let tracing = self.pending.as_ref().map(|p| p.tracing).unwrap_or(false);
+        if self.evidence.is_some() {
+            self.stop_evidence(now, "dir_changed", &mut actions);
+            if tracing {
+                if let Some(p) = self.pending.clone() {
+                    let _ = self.start_evidence(&p, now, snap, &mut actions);
+                }
+            }
+        }
+        actions.push(PrivacyAction::Log {
+            what: "evidence_dir".into(),
+            target: self.evidence_dir_display(),
+            detail: "取证保存目录已变更".into(),
+        });
+        actions
+    }
+
     fn save_rules(&self) {
         if let Some(dir) = self.rules_path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -113,6 +177,7 @@ impl PrivacyGuard {
             version: 1,
             allow: self.allow.iter().cloned().collect(),
             deny: self.deny.iter().cloned().collect(),
+            evidence_dir: self.custom_evidence_dir.clone(),
         };
         if let Ok(text) = serde_json::to_string_pretty(&doc) {
             let _ = std::fs::write(&self.rules_path, text);
@@ -206,6 +271,7 @@ impl PrivacyGuard {
                     category, reason_text, dur, "当前无前台操作"
                 ),
                 tracing: false,
+                evidence_dir: self.evidence_dir_display(),
             };
             self.pending = Some(prompt.clone());
             self.prompt_created_at = now;
@@ -281,12 +347,11 @@ impl PrivacyGuard {
                 return actions;
             }
             if self.evidence.is_none() {
-                let _ = self.start_evidence(&p, now, &mut actions);
+                let _ = self.start_evidence(&p, now, snap, &mut actions);
             }
             if let Some(p) = self.pending.as_mut() {
                 p.tracing = true;
             }
-            let _ = snap;
         } else {
             if self
                 .pending
@@ -332,13 +397,18 @@ impl PrivacyGuard {
         &mut self,
         p: &ConsentPrompt,
         now: u64,
+        snap: &Snapshot,
         actions: &mut Vec<PrivacyAction>,
     ) -> Result<(), String> {
-        let dir = self
-            .data_dir
-            .join("evidence")
-            .join(format!("incident-{}", p.id));
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let _ = snap;
+        let mut root = self.evidence_root();
+        let mut dir = root.join(format!("incident-{}", p.id));
+        if std::fs::create_dir_all(&dir).is_err() {
+            // 用户指定目录不可写时退回默认 ProgramData，避免静默丢证据。
+            root = self.data_dir.join("evidence");
+            dir = root.join(format!("incident-{}", p.id));
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        }
         let meta = serde_json::json!({
             "version": 1,
             "incident_id": p.id,

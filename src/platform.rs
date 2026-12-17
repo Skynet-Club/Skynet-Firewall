@@ -1367,6 +1367,49 @@ pub fn set_mini_window_chrome(hwnd: isize, mini: bool) {
     }
 }
 
+/// 原生“选择文件夹”对话框；取消返回 None。
+pub fn pick_folder(initial: &str) -> Option<String> {
+    use ::windows::core::{PCWSTR, PWSTR};
+    use ::windows::Win32::Foundation::{HWND, LPARAM};
+    use ::windows::Win32::UI::Shell::{
+        ILFree, SHBrowseForFolderW, SHGetPathFromIDListW, BIF_EDITBOX, BIF_NEWDIALOGSTYLE,
+        BIF_RETURNONLYFSDIRS, BROWSEINFOW,
+    };
+    let title: Vec<u16> = "选择取证证据保存目录"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut display = [0u16; 260];
+    let bi = BROWSEINFOW {
+        hwndOwner: HWND::default(),
+        pidlRoot: std::ptr::null_mut(),
+        pszDisplayName: PWSTR(display.as_mut_ptr()),
+        lpszTitle: PCWSTR(title.as_ptr()),
+        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX,
+        lpfn: None,
+        lParam: LPARAM(0),
+        iImage: 0,
+    };
+    unsafe {
+        let pidl = SHBrowseForFolderW(&bi);
+        if pidl.is_null() {
+            return None;
+        }
+        let ok = SHGetPathFromIDListW(pidl, &mut display).as_bool();
+        ILFree(Some(pidl));
+        if !ok {
+            return None;
+        }
+    }
+    let _ = initial;
+    let len = display
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(display.len());
+    let picked = String::from_utf16_lossy(&display[..len]);
+    (!picked.is_empty()).then_some(picked)
+}
+
 /// 当前前台窗口所属 PID。拿不到就返回 None。
 pub fn foreground_pid() -> Option<u32> {
     use ::windows::Win32::UI::WindowsAndMessaging::{

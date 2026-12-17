@@ -188,6 +188,9 @@ pub struct ConsentPrompt {
     pub reason: String,
     #[serde(default)]
     pub tracing: bool,
+    /// 当前取证保存根目录（默认 ProgramData\SkynetFirewall\evidence）
+    #[serde(default)]
+    pub evidence_dir: String,
 }
 
 /// 本机传感器设备存在性
@@ -244,6 +247,12 @@ pub struct Snapshot {
     pub evidence_active: bool,
     #[serde(default)]
     pub evidence_label: String,
+    /// 当前正在取证的目标应用 key（没有为空）
+    #[serde(default)]
+    pub evidence_target: String,
+    /// 当前取证会话保存目录（没有为空）
+    #[serde(default)]
+    pub evidence_session_dir: String,
 }
 
 /// 界面 → helper 的命令。
@@ -266,6 +275,8 @@ pub enum Cmd {
     EvidenceToggle { prompt_id: u64, on: bool },
     /// 停止当前取证会话。
     EvidenceStop,
+    /// 设置取证保存根目录。
+    EvidenceDir { path: String },
     /// 摘掉当前生效的防火墙规则（保留用户意图）。GUI 关闭时发。
     Release,
     /// 退出。

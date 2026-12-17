@@ -1318,7 +1318,7 @@ impl Sentinel {
         }
         let mut cmd: Option<Cmd> = None;
         let screen = ctx.content_rect();
-        let modal_rect = Rect::from_center_size(screen.center(), vec2(620.0, 398.0));
+        let modal_rect = Rect::from_center_size(screen.center(), vec2(620.0, 448.0));
         egui::Area::new(egui::Id::new("consent_modal"))
             .order(egui::Order::Foreground)
             .fixed_pos(modal_rect.min)
@@ -1393,20 +1393,58 @@ impl Sentinel {
                 );
                 ui.add_space(10.0);
                 let mut checked = self.evidence_checked;
-                if ui
-                    .checkbox(&mut checked, RichText::new("事件追溯（定向记录本次事件证据）").size(11.0))
-                    .changed()
-                {
-                    self.evidence_checked = checked;
-                    cmd = Some(Cmd::EvidenceToggle {
-                        prompt_id: p.id,
-                        on: checked,
+                ui.horizontal(|ui| {
+                    if toggle_switch(ui, &mut checked) {
+                        self.evidence_checked = checked;
+                        cmd = Some(Cmd::EvidenceToggle {
+                            prompt_id: p.id,
+                            on: checked,
+                        });
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("事件追溯（开启取证）")
+                            .size(11.5)
+                            .color(theme::TEXT),
+                    );
+                });
+                if checked || p.tracing {
+                    ui.add_space(5.0);
+                    let dir = if p.evidence_dir.is_empty() {
+                        r"%ProgramData%\SkynetFirewall\evidence".to_string()
+                    } else {
+                        p.evidence_dir.clone()
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("保存地址").size(10.5).color(theme::FAINT));
+                        egui::Frame::NONE
+                            .fill(theme::FIELD)
+                            .stroke(Stroke::new(1.0, theme::FIELD_BORDER))
+                            .inner_margin(Margin::symmetric(6, 4))
+                            .show(ui, |ui| {
+                                ui.set_width(420.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(fit_text(&dir, 408.0, 10.5))
+                                            .size(10.5)
+                                            .color(theme::DIM),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&dir);
+                            });
+                        if folder_icon_button(ui) {
+                            if let Some(picked) = crate::platform::pick_folder(&dir) {
+                                cmd = Some(Cmd::EvidenceDir { path: picked });
+                            }
+                        }
                     });
                 }
+                ui.add_space(4.0);
                 ui.add(
                     egui::Label::new(
                         RichText::new(
-                            "不勾选时不保存逐连接高频日志；取证只记录本事件相关元数据，默认 15 分钟自动停止。",
+                            "关闭时不保存逐连接高频日志；开启后只记录本事件相关元数据到上面的保存地址，默认 15 分钟自动停止。",
                         )
                         .size(10.0)
                         .color(theme::FAINT),
@@ -2034,6 +2072,8 @@ impl Sentinel {
         let Some(app) = self.snap.apps.iter().find(|a| a.key == sel).cloned() else {
             return;
         };
+        let ev_active = self.snap.evidence_active && self.snap.evidence_target == app.key;
+        let ev_dir = self.snap.evidence_session_dir.clone();
         let mut close_req = false;
         let mut block_req = false;
         let mut kill_req = false;
@@ -2093,6 +2133,28 @@ impl Sentinel {
                                 .show(ui, |ui| {
                                     ui.label(RichText::new(label).size(10.0).color(color));
                                 });
+                            if app.blocked {
+                                egui::Frame::NONE
+                                    .fill(theme::DANGER.gamma_multiply(0.16))
+                                    .corner_radius(CornerRadius::same(3))
+                                    .inner_margin(Margin::symmetric(5, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("已拦截").size(10.0).color(theme::DANGER),
+                                        );
+                                    });
+                            }
+                            if ev_active {
+                                egui::Frame::NONE
+                                    .fill(theme::WARN.gamma_multiply(0.16))
+                                    .corner_radius(CornerRadius::same(3))
+                                    .inner_margin(Margin::symmetric(5, 1))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("取证中").size(10.0).color(theme::WARN),
+                                        );
+                                    });
+                            }
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(&sub).size(11.0).color(theme::FAINT),
@@ -2144,6 +2206,19 @@ impl Sentinel {
                                 &app.user
                             },
                         );
+                        kv(
+                            ui,
+                            "状态",
+                            if app.blocked {
+                                "已拦截（WFP）"
+                            } else {
+                                "正常"
+                            },
+                        );
+                        if ev_active {
+                            kv(ui, "取证", "正在取证");
+                            kv(ui, "证据保存", &ev_dir);
+                        }
                         kv(
                             ui,
                             "进程",
@@ -3378,6 +3453,76 @@ fn sensor_history_card(ui: &mut Ui, snap: &Snapshot, now: u64) {
         });
 }
 
+fn toggle_switch(ui: &mut Ui, on: &mut bool) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(38.0, 20.0), Sense::click());
+    let resp = resp.on_hover_text("开启/关闭事件追溯取证");
+    let t = ui.ctx().animate_bool(resp.id, *on);
+    let track = if *on {
+        theme::OK
+    } else {
+        Color32::from_rgb(0x5a, 0x5a, 0x5a)
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(10), track);
+    let knob_r = 7.0;
+    let x = rect.left() + knob_r + 3.0 + t * (rect.width() - 2.0 * knob_r - 6.0);
+    p.circle_filled(
+        pos2(x, rect.center().y),
+        knob_r,
+        Color32::from_rgb(0xf4, 0xf4, 0xf4),
+    );
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *on, "事件追溯")
+    });
+    if resp.clicked() {
+        *on = !*on;
+        true
+    } else {
+        false
+    }
+}
+
+fn folder_icon_button(ui: &mut Ui) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 24.0), Sense::click());
+    let resp = resp.on_hover_text("选择取证保存目录");
+    let p = ui.painter();
+    let bg = if resp.hovered() {
+        theme::ROW_HOVER
+    } else {
+        theme::FIELD
+    };
+    p.rect_filled(rect, CornerRadius::same(3), bg);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0, theme::FIELD_BORDER),
+        StrokeKind::Inside,
+    );
+    let color = if resp.hovered() {
+        theme::TEXT
+    } else {
+        theme::DIM
+    };
+    let r = rect.shrink(7.0);
+    // 文件夹小图标：上方标签页 + 下方主体
+    let tab = Rect::from_min_size(
+        pos2(r.left() + 1.0, r.top() + 1.0),
+        vec2(r.width() * 0.42, r.height() * 0.26),
+    );
+    p.rect_filled(tab, CornerRadius::same(1), color);
+    let body = Rect::from_min_size(
+        pos2(r.left() + 1.0, r.top() + r.height() * 0.28),
+        vec2(r.width() - 2.0, r.height() * 0.62),
+    );
+    p.rect_stroke(
+        body,
+        CornerRadius::same(2),
+        Stroke::new(1.4, color),
+        StrokeKind::Inside,
+    );
+    resp.clicked()
+}
+
 fn fmt_duration(secs: u64) -> String {
     if secs < 60 {
         format!("{secs} 秒")
@@ -3698,6 +3843,8 @@ mod tests {
             consent: None,
             evidence_active: false,
             evidence_label: String::new(),
+            evidence_target: String::new(),
+            evidence_session_dir: String::new(),
         }
     }
 
