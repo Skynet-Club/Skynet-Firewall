@@ -6,6 +6,10 @@
 //! 只读取最近一次开始/结束时间，不读取内容；加速度传感器只查存在性。
 
 use crate::model::{SensorDevice, SensorUsage, Snapshot};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::PathBuf;
 
 /// ConsentStore 的 NonPackaged 子键把 `\` 替换成 `#`，这里还原成 exe 路径。
 pub fn decode_path_key(key: &str) -> String {
@@ -26,6 +30,166 @@ pub fn filetime_to_unix(ft: u64) -> Option<u64> {
 /// 进程崩溃时 Stop 可能一直为 0，所以不能只看时间戳。
 pub fn is_active(stop_ft: u64, process_alive: bool) -> bool {
     stop_ft == 0 && process_alive
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SensorLedgerRecord {
+    ts: u64,
+    event: String,
+    usage: SensorUsage,
+}
+
+/// 传感器会话账本：只在出现新会话/状态变化时追加一行，避免每秒刷盘。
+pub struct SensorLedger {
+    dir: PathBuf,
+    prev: HashMap<String, SensorUsage>,
+    recent: Vec<SensorUsage>,
+}
+
+impl SensorLedger {
+    pub fn new(dir: PathBuf) -> Self {
+        let mut me = Self {
+            dir,
+            prev: HashMap::new(),
+            recent: Vec::new(),
+        };
+        me.prune(crate::model::now_unix(), 14);
+        me.load_recent();
+        me
+    }
+
+    fn prune(&self, now: u64, keep_days: u64) {
+        let oldest = (now / 86_400).saturating_sub(keep_days);
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Some(day) = name
+                .strip_prefix("sensor-")
+                .and_then(|s| s.strip_suffix(".jsonl"))
+                .and_then(|s| s.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if day < oldest {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+
+    fn load_recent(&mut self) {
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        let mut files: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| {
+                        let n = n.to_string_lossy();
+                        n.starts_with("sensor-") && n.ends_with(".jsonl")
+                    })
+                    .unwrap_or(false)
+            })
+            .collect();
+        files.sort();
+        for p in files {
+            let Ok(text) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            for line in text.lines() {
+                let Ok(rec) = serde_json::from_str::<SensorLedgerRecord>(line) else {
+                    continue;
+                };
+                self.prev.insert(rec.usage.key.clone(), rec.usage.clone());
+                self.upsert_recent(&rec.usage);
+            }
+        }
+    }
+
+    fn upsert_recent(&mut self, usage: &SensorUsage) {
+        if let Some(slot) = self.recent.iter_mut().find(|u| {
+            u.key == usage.key && u.started_at == usage.started_at && u.kind == usage.kind
+        }) {
+            *slot = usage.clone();
+        } else {
+            self.recent.push(usage.clone());
+        }
+        self.recent.sort_by(|a, b| {
+            b.active
+                .cmp(&a.active)
+                .then(b.started_at.cmp(&a.started_at))
+        });
+        self.recent.truncate(100);
+    }
+
+    fn append(&self, rec: &SensorLedgerRecord) {
+        if std::fs::create_dir_all(&self.dir).is_err() {
+            return;
+        }
+        let path = self.dir.join(format!("sensor-{}.jsonl", rec.ts / 86_400));
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            if let Ok(line) = serde_json::to_string(rec) {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+    }
+
+    /// 每个快照周期调用一次；返回供界面显示的最近历史会话（按开始时间倒序）。
+    pub fn update(&mut self, now: u64, current: &[SensorUsage]) -> Vec<SensorUsage> {
+        let mut seen = std::collections::HashSet::new();
+        for u in current {
+            seen.insert(u.key.clone());
+            let prev = self.prev.get(&u.key);
+            let event = match prev {
+                None => Some(if u.active { "started" } else { "observed" }),
+                Some(p) if p.started_at != u.started_at => {
+                    Some(if u.active { "started" } else { "observed" })
+                }
+                Some(p) if !p.active && u.active => Some("started"),
+                Some(p) if p.active && !u.active => Some("stopped"),
+                Some(p) if p.stopped_at != u.stopped_at && !u.active => Some("stopped"),
+                _ => None,
+            };
+            if let Some(event) = event {
+                let rec = SensorLedgerRecord {
+                    ts: now,
+                    event: event.to_string(),
+                    usage: u.clone(),
+                };
+                self.append(&rec);
+                self.upsert_recent(u);
+            }
+            self.prev.insert(u.key.clone(), u.clone());
+        }
+        // 上一帧活跃、这一帧从注册表消失的会话，补一条 stop。
+        let vanished: Vec<SensorUsage> = self
+            .prev
+            .iter()
+            .filter(|(k, u)| u.active && !seen.contains(*k))
+            .map(|(_, u)| u.clone())
+            .collect();
+        for mut u in vanished {
+            u.active = false;
+            u.stopped_at = Some(now);
+            let rec = SensorLedgerRecord {
+                ts: now,
+                event: "stopped".to_string(),
+                usage: u.clone(),
+            };
+            self.append(&rec);
+            self.upsert_recent(&u);
+            self.prev.remove(&u.key);
+        }
+        self.prev.retain(|k, _| seen.contains(k));
+        self.recent.iter().take(50).cloned().collect()
+    }
 }
 
 pub fn collect(snap: &Snapshot) -> (Vec<SensorUsage>, Vec<SensorDevice>) {
@@ -420,5 +584,46 @@ mod tests {
         assert!(!is_active(0, false), "崩溃残留不能永久显示使用中");
         assert!(!is_active(123, true), "Stop 非 0 说明已结束");
         assert!(!is_active(123, false));
+    }
+
+    fn sample_usage(active: bool, started_at: u64) -> SensorUsage {
+        SensorUsage {
+            kind: crate::model::SensorKind::Microphone,
+            app_name: "demo".into(),
+            exe: r"C:\demo\demo.exe".into(),
+            publisher: "Demo".into(),
+            user: "U".into(),
+            pid: Some(1),
+            active,
+            started_at,
+            stopped_at: if active { None } else { Some(started_at + 5) },
+            source: "test".into(),
+            key: "Microphone|demo".into(),
+        }
+    }
+
+    #[test]
+    fn ledger_records_start_and_stop_without_spamming() {
+        let dir = std::env::temp_dir().join(format!("skynet-sensor-ledger-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut l = SensorLedger::new(dir.clone());
+        let active = sample_usage(true, 1000);
+        l.update(1000, std::slice::from_ref(&active));
+        l.update(1001, std::slice::from_ref(&active));
+        let stopped = sample_usage(false, 1000);
+        let hist = l.update(1002, &[stopped]);
+        assert!(!hist.is_empty());
+        assert!(!hist[0].active);
+        let day = 1000 / 86_400;
+        let text = std::fs::read_to_string(dir.join(format!("sensor-{day}.jsonl"))).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "只应有 started + stopped，不应每秒写：{text}"
+        );
+        assert!(lines[0].contains("started"));
+        assert!(lines[1].contains("stopped"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

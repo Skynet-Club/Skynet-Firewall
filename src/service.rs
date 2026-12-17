@@ -270,6 +270,9 @@ fn serve_client(pipe: HANDLE, backend: &mut WindowsBackend) {
     let mut bucket = FlowBucket::new(now_unix());
     let mut prev_totals: std::collections::HashMap<String, (u64, u64)> =
         std::collections::HashMap::new();
+    let mut sensor_ledger = Some(crate::sensors::SensorLedger::new(
+        crate::ledger::default_dir(),
+    ));
 
     loop {
         if STOP.load(Ordering::SeqCst) {
@@ -308,6 +311,10 @@ fn serve_client(pipe: HANDLE, backend: &mut WindowsBackend) {
             let (sensors, sensor_devices) = crate::sensors::collect(&snap);
             snap.sensors = sensors;
             snap.sensor_devices = sensor_devices;
+            if let Some(sl) = sensor_ledger.as_mut() {
+                let hist = sl.update(snap.ts, &snap.sensors);
+                snap.sensor_history = hist;
+            }
 
             let deltas = crate::ledger::flow_deltas(&mut prev_totals, &snap.apps);
             if prev_totals.len() > 64 {

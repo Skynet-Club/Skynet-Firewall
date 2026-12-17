@@ -1313,6 +1313,8 @@ impl Sentinel {
                         sensor_card(ui, crate::model::SensorKind::Location, snap, now);
                         ui.add_space(8.0);
                         accelerometer_card(ui, snap);
+                        ui.add_space(8.0);
+                        sensor_history_card(ui, snap, now);
                     });
             });
     }
@@ -3123,6 +3125,71 @@ fn accelerometer_card(ui: &mut Ui, snap: &Snapshot) {
         });
 }
 
+fn sensor_history_card(ui: &mut Ui, snap: &Snapshot, now: u64) {
+    Frame::NONE
+        .fill(theme::DOCK)
+        .stroke(Stroke::new(1.0, theme::SEP))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("历史记录").size(13.0).color(theme::TEXT));
+                ui.label(
+                    RichText::new("服务账本里最近 50 条会话（只记录起止状态变化）")
+                        .size(10.0)
+                        .color(theme::FAINT),
+                );
+            });
+            if snap.sensor_history.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new("暂无历史记录").size(11.0).color(theme::FAINT));
+                return;
+            }
+            ui.add_space(4.0);
+            for u in snap.sensor_history.iter().take(20) {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(u.kind.label())
+                            .size(10.5)
+                            .color(theme::ACCENT),
+                    );
+                    ui.label(
+                        RichText::new(if u.app_name.is_empty() {
+                            "未知应用"
+                        } else {
+                            &u.app_name
+                        })
+                        .size(11.0)
+                        .color(theme::TEXT),
+                    );
+                    if let Some(pid) = u.pid {
+                        ui.label(
+                            RichText::new(format!("PID {pid}"))
+                                .size(10.0)
+                                .color(theme::FAINT),
+                        );
+                    }
+                    let when = if u.active {
+                        format!(
+                            "{}前开始 · 使用中 {}",
+                            fmt_duration(now.saturating_sub(u.started_at)),
+                            fmt_duration(now.saturating_sub(u.started_at))
+                        )
+                    } else if let Some(stop) = u.stopped_at {
+                        format!(
+                            "{}前开始 · 持续 {}",
+                            fmt_duration(now.saturating_sub(u.started_at)),
+                            fmt_duration(stop.saturating_sub(u.started_at))
+                        )
+                    } else {
+                        format!("{}前开始", fmt_duration(now.saturating_sub(u.started_at)))
+                    };
+                    ui.label(RichText::new(when).size(10.0).color(theme::FAINT));
+                });
+            }
+        });
+}
+
 fn fmt_duration(secs: u64) -> String {
     if secs < 60 {
         format!("{secs} 秒")
@@ -3439,6 +3506,7 @@ mod tests {
             notice: None,
             sensors: Vec::new(),
             sensor_devices: Vec::new(),
+            sensor_history: Vec::new(),
         }
     }
 

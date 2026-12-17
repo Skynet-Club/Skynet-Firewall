@@ -214,6 +214,9 @@ pub struct Snapshot {
     /// 传感器设备清单
     #[serde(default)]
     pub sensor_devices: Vec<SensorDevice>,
+    /// 传感器历史会话（本机服务自己维护的账本摘要，按开始时间倒序）
+    #[serde(default)]
+    pub sensor_history: Vec<SensorUsage>,
 }
 
 /// 界面 → helper 的命令。
