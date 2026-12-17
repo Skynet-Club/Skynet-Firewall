@@ -171,6 +171,25 @@ pub struct SensorUsage {
     pub key: String,
 }
 
+/// 上传授权弹窗（0.5.0）
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ConsentPrompt {
+    pub id: u64,
+    pub app_key: String,
+    pub app_name: String,
+    pub exe: String,
+    pub publisher: String,
+    pub user: String,
+    pub pids: Vec<i32>,
+    pub remote: String,
+    pub bytes_up: u64,
+    pub bytes_down: u64,
+    pub duration_secs: u64,
+    pub reason: String,
+    #[serde(default)]
+    pub tracing: bool,
+}
+
 /// 本机传感器设备存在性
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SensorDevice {
@@ -217,6 +236,14 @@ pub struct Snapshot {
     /// 传感器历史会话（本机服务自己维护的账本摘要，按开始时间倒序）
     #[serde(default)]
     pub sensor_history: Vec<SensorUsage>,
+    /// 待处理的上传授权弹窗
+    #[serde(default)]
+    pub consent: Option<ConsentPrompt>,
+    /// 是否有定向取证会话正在运行
+    #[serde(default)]
+    pub evidence_active: bool,
+    #[serde(default)]
+    pub evidence_label: String,
 }
 
 /// 界面 → helper 的命令。
@@ -233,6 +260,12 @@ pub enum Cmd {
     Kill { key: String, exe: String },
     /// 切换安全级别（决定 input 链上挡哪一批端口）。
     SetLevel { level: SecurityLevel },
+    /// 回答上传授权弹窗：true=允许，false=拦截（否）。
+    ConsentDecision { id: u64, allow: bool },
+    /// 勾选/取消“事件追溯”复选框，定向开始/停止取证。
+    EvidenceToggle { prompt_id: u64, on: bool },
+    /// 停止当前取证会话。
+    EvidenceStop,
     /// 摘掉当前生效的防火墙规则（保留用户意图）。GUI 关闭时发。
     Release,
     /// 退出。

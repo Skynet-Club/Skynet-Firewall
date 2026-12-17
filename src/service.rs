@@ -273,6 +273,7 @@ fn serve_client(pipe: HANDLE, backend: &mut WindowsBackend) {
     let mut sensor_ledger = Some(crate::sensors::SensorLedger::new(
         crate::ledger::default_dir(),
     ));
+    let mut privacy = crate::privacy::PrivacyGuard::new(crate::firewall::data_dir());
 
     loop {
         if STOP.load(Ordering::SeqCst) {
@@ -299,7 +300,9 @@ fn serve_client(pipe: HANDLE, backend: &mut WindowsBackend) {
                 }
                 match serde_json::from_str::<Cmd>(&line) {
                     Ok(Cmd::Quit) => return,
-                    Ok(cmd) => handle_cmd(cmd, backend, &last, &mut notice, &mut ledger),
+                    Ok(cmd) => {
+                        handle_cmd(cmd, backend, &last, &mut notice, &mut ledger, &mut privacy)
+                    }
                     Err(e) => eprintln!("看不懂的命令：{e}"),
                 }
             }
@@ -315,6 +318,13 @@ fn serve_client(pipe: HANDLE, backend: &mut WindowsBackend) {
                 let hist = sl.update(snap.ts, &snap.sensors);
                 snap.sensor_history = hist;
             }
+            let now = snap.ts;
+            let fg = crate::platform::foreground_pid();
+            let actions = privacy.tick(now, &snap, fg);
+            apply_privacy_actions(actions, backend, &mut ledger, Some(&mut snap));
+            snap.consent = privacy.pending().cloned();
+            snap.evidence_active = privacy.evidence_active();
+            snap.evidence_label = privacy.evidence_label();
 
             let deltas = crate::ledger::flow_deltas(&mut prev_totals, &snap.apps);
             if prev_totals.len() > 64 {
@@ -356,12 +366,68 @@ fn serve_client(pipe: HANDLE, backend: &mut WindowsBackend) {
     }
 }
 
+fn apply_privacy_actions(
+    actions: Vec<crate::privacy::PrivacyAction>,
+    backend: &mut WindowsBackend,
+    ledger: &mut Option<Ledger>,
+    mut snap: Option<&mut Snapshot>,
+) {
+    use crate::privacy::PrivacyAction;
+    for a in actions {
+        match a {
+            PrivacyAction::Block { key, pids, why } => {
+                let _ = backend.block(&key, &pids, &[]);
+                if let Some(s) = snap.as_deref_mut() {
+                    if let Some(app) = s.apps.iter_mut().find(|x| x.key == key) {
+                        app.blocked = true;
+                    }
+                }
+                if let Some(l) = ledger.as_mut() {
+                    let _ = l.append(&Record::Action {
+                        ts: now_unix(),
+                        actor: "privacy".into(),
+                        what: "privacy_block".into(),
+                        target: key,
+                        detail: why,
+                        ok: true,
+                    });
+                }
+            }
+            PrivacyAction::Unblock { key } => {
+                let _ = backend.unblock(&key);
+                if let Some(s) = snap.as_deref_mut() {
+                    if let Some(app) = s.apps.iter_mut().find(|x| x.key == key) {
+                        app.blocked = false;
+                    }
+                }
+            }
+            PrivacyAction::Log {
+                what,
+                target,
+                detail,
+            } => {
+                if let Some(l) = ledger.as_mut() {
+                    let _ = l.append(&Record::Action {
+                        ts: now_unix(),
+                        actor: "privacy".into(),
+                        what,
+                        target,
+                        detail,
+                        ok: true,
+                    });
+                }
+            }
+        }
+    }
+}
+
 fn handle_cmd(
     cmd: Cmd,
     backend: &mut WindowsBackend,
     last: &Snapshot,
     notice: &mut Option<String>,
     ledger: &mut Option<Ledger>,
+    privacy: &mut crate::privacy::PrivacyGuard,
 ) {
     let (what, target, detail, ok, msg) = match cmd {
         Cmd::Block { key } => {
@@ -426,6 +492,52 @@ fn handle_cmd(
             false,
             "Windows 版暂不支持入站端口防护".to_string(),
         ),
+        Cmd::ConsentDecision { id, allow } => {
+            let actions = privacy.decide(id, allow, now_unix());
+            apply_privacy_actions(actions, backend, ledger, None);
+            (
+                if allow {
+                    "privacy_allow"
+                } else {
+                    "privacy_deny"
+                },
+                format!("#{id}"),
+                String::new(),
+                true,
+                if allow {
+                    "已允许该应用上传（已记住选择）".to_string()
+                } else {
+                    "已拦截该应用上传（已记住选择）".to_string()
+                },
+            )
+        }
+        Cmd::EvidenceToggle { prompt_id, on } => {
+            let actions = privacy.evidence_toggle(prompt_id, on, now_unix(), last);
+            apply_privacy_actions(actions, backend, ledger, None);
+            (
+                "evidence_toggle",
+                format!("#{prompt_id}"),
+                format!("on={on}"),
+                true,
+                if on {
+                    "已开始定向取证（仅记录当前事件相关元数据）".to_string()
+                } else {
+                    "已停止定向取证".to_string()
+                },
+            )
+        }
+        Cmd::EvidenceStop => {
+            let mut actions = Vec::new();
+            privacy.stop_evidence(now_unix(), "user_stop", &mut actions);
+            apply_privacy_actions(actions, backend, ledger, None);
+            (
+                "evidence_stop",
+                String::new(),
+                String::new(),
+                true,
+                "已停止定向取证".to_string(),
+            )
+        }
         // 服务模式下 GUI 关闭不应该解除防护；规则留给服务继续执行。
         Cmd::Release => (
             "release",

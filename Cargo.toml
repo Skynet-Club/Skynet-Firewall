@@ -1,6 +1,6 @@
 ﻿[package]
 name = "skynet-firewall-windows"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 description = "天网哨兵 Windows 版 — 联网进程观测与按应用拦截"
@@ -28,6 +28,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 png = "0.17"
 raw-window-handle = "0.6"
+sha2 = "0.10"
 
 [build-dependencies]
 winresource = "0.1"

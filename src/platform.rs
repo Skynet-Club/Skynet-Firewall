@@ -1367,6 +1367,22 @@ pub fn set_mini_window_chrome(hwnd: isize, mini: bool) {
     }
 }
 
+/// 当前前台窗口所属 PID。拿不到就返回 None。
+pub fn foreground_pid() -> Option<u32> {
+    use ::windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        (pid != 0).then_some(pid)
+    }
+}
+
 /// 把当前进程的工作集还给系统。隐藏到托盘后调用：GUI 只剩数据轮询，
 /// 没必要继续把字体/GPU 页面压在物理内存里。
 pub fn trim_working_set() {
