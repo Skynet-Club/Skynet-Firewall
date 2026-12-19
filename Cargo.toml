@@ -44,6 +44,7 @@ windows = { version = "0.62", features = [
     "Wdk_NetworkManagement_WindowsFilteringPlatform",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
     "Devices_Sensors",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_WindowsFilteringPlatform",

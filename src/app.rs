@@ -17,17 +17,7 @@ use std::time::Duration;
 /// 波形点数 = 120。服务每秒发两帧，所以仍然是一分钟满格。
 const WAVE_LEN: usize = 120;
 
-// 定宽列。波形列吃剩余宽度（窗口缩放时只有它变），其余列宽一分不动，
-/// 这样数值从 9 B/s 涨到 900 MB/s 也不会有任何一列位移。
-const C_NAME: f32 = 160.0;
-const C_VENDOR: f32 = 96.0;
-/// 84 才放得下「memcached」这类长用户名；72 会截成「memcache」，少个字母比截断更误导。
-const C_USER: f32 = 104.0;
-const C_PORT: f32 = 72.0;
-const C_UP: f32 = 76.0;
-const C_DOWN: f32 = 76.0;
-const C_BW: f32 = 86.0;
-const PAD_L: f32 = 10.0;
+/// 表格行高。
 const ROW_H: f32 = 38.0;
 /// 详情卡上半区最大高度：分割线锚在这里，切换应用/页签时下面的 terminal 不上下窜。
 /// 310 能放下 System/svchost 这类长作用 + 风险提示；窗口矮时按下方保留区动态收缩。
@@ -58,6 +48,9 @@ const MATRIX: Color32 = Color32::from_rgb(0xd7, 0xe3, 0xd7);
 const MATRIX_DIM: Color32 = Color32::from_rgb(0x7f, 0x9f, 0x7f);
 const MATRIX_BG: Color32 = Color32::from_rgb(0x10, 0x15, 0x10);
 const MATRIX_TAB_ON: Color32 = Color32::from_rgb(0x28, 0x36, 0x1e);
+/// 终端行 / 方向灯的方向色：上行红、下行绿（跟 UI Demo 对齐）。
+const TERM_UP: Color32 = Color32::from_rgb(0xff, 0x9a, 0x8a);
+const TERM_DOWN: Color32 = Color32::from_rgb(0x7f, 0xd9, 0x9a);
 
 /// 列表的排序方式。Flow 是采集端给的顺序（按累计流量），也是默认。
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -113,12 +106,37 @@ fn is_system_account(user: &str) -> bool {
         || u.starts_with("nt authority\\")
 }
 
-/// 终端里连接的排序依据：按上行还是按下行。
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
-enum ConnSort {
+/// 终端里显示/排序的一个方向（上行或下行）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Dir {
     Up,
-    #[default]
     Down,
+}
+
+/// 终端里连接的显示方向开关：上行 / 下行各自独立，至少保留一个。
+/// Demo 里两盏方向灯能同时亮；关掉一盏就只看另一个方向。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct ConnDirs {
+    up: bool,
+    down: bool,
+}
+
+impl Default for ConnDirs {
+    fn default() -> Self {
+        Self { up: true, down: true }
+    }
+}
+
+impl ConnDirs {
+    /// 点方向灯：翻转那一边；要是会把最后一边也关掉就返回 None（拒绝）。
+    fn toggle(self, d: Dir) -> Option<Self> {
+        let mut next = self;
+        match d {
+            Dir::Up => next.up = !next.up,
+            Dir::Down => next.down = !next.down,
+        };
+        (next.up || next.down).then_some(next)
+    }
 }
 
 /// 连接区当前看的是哪一组。
@@ -129,14 +147,101 @@ enum ConnTab {
     Udp,
 }
 
-/// 除波形外的固定占位。
-fn fixed_width() -> f32 {
-    C_NAME + C_VENDOR + C_USER + C_PORT + C_UP + C_DOWN + C_BW + PAD_L
+/// 表格一行/表头的列布局。固定列（类型徽标/端口/上行/下行/带宽）写死，
+/// 弹性列（名字/厂商/用户/波形）按 Demo 的 fr 比例分剩余宽度。
+#[derive(Clone, Copy, Debug)]
+struct Cols {
+    kind_x: f32,
+    name_w: f32,
+    vendor_w: f32,
+    user_w: f32,
+    port_w: f32,
+    up_w: f32,
+    down_w: f32,
+    bw_w: f32,
+    wave_w: f32,
+    /// 各列左缘（相对表内容左缘）。
+    name_x: f32,
+    vendor_x: f32,
+    user_x: f32,
+    port_x: f32,
+    up_x: f32,
+    down_x: f32,
+    bw_x: f32,
+    wave_x: f32,
 }
 
-/// 波形宽度 = 剩余空间。窄窗口下变窄、宽窗口下封顶 280，绝不挤掉别的列。
-fn wave_width(avail: f32) -> f32 {
-    (avail - fixed_width()).clamp(56.0, 280.0)
+fn layout_cols(avail: f32) -> Cols {
+    const GAP: f32 = 8.0;
+    const PAD: f32 = 14.0;
+    const KIND: f32 = 38.0;
+    const PORT: f32 = 60.0;
+    const UP: f32 = 72.0;
+    const DOWN: f32 = 72.0;
+    const BW: f32 = 80.0;
+
+    let fixed = KIND + PORT + UP + DOWN + BW + 8.0 * GAP + 2.0 * PAD;
+    let budget = (avail - fixed).max(0.0);
+
+    // 弹性列：名字 / 厂商 / 用户 / 波形。先保证各列下限，剩余再按 fr 加给各列；
+    // 窄到连下限都放不下时，按各自下限等比缩，保证永不溢出。
+    let mins = [130.0_f32, 56.0, 56.0, 72.0];
+    let frs = [2.3_f32, 0.8, 0.75, 1.2];
+    let min_sum: f32 = mins.iter().sum();
+    let fr_sum: f32 = frs.iter().sum();
+    let widths: [f32; 4] = if budget >= min_sum {
+        let extra = budget - min_sum;
+        [
+            mins[0] + extra * frs[0] / fr_sum,
+            mins[1] + extra * frs[1] / fr_sum,
+            mins[2] + extra * frs[2] / fr_sum,
+            mins[3] + extra * frs[3] / fr_sum,
+        ]
+    } else {
+        [
+            mins[0] / min_sum * budget,
+            mins[1] / min_sum * budget,
+            mins[2] / min_sum * budget,
+            mins[3] / min_sum * budget,
+        ]
+    };
+
+    let mut x = PAD + KIND + GAP;
+    let name_x = x;
+    x += widths[0] + GAP;
+    let vendor_x = x;
+    x += widths[1] + GAP;
+    let user_x = x;
+    x += widths[2] + GAP;
+    let port_x = x;
+    x += PORT + GAP;
+    let up_x = x;
+    x += UP + GAP;
+    let down_x = x;
+    x += DOWN + GAP;
+    let bw_x = x;
+    x += BW + GAP;
+    let wave_x = x;
+
+    Cols {
+        kind_x: PAD,
+        name_w: widths[0],
+        vendor_w: widths[1],
+        user_w: widths[2],
+        port_w: PORT,
+        up_w: UP,
+        down_w: DOWN,
+        bw_w: BW,
+        wave_w: widths[3],
+        name_x,
+        vendor_x,
+        user_x,
+        port_x,
+        up_x,
+        down_x,
+        bw_x,
+        wave_x,
+    }
 }
 
 pub struct Sentinel {
@@ -167,8 +272,8 @@ pub struct Sentinel {
     only_sensitive: bool,
     /// 标题里的域名这一刻是否被悬停（用来决定它的颜色）
     link_hot: bool,
-    /// 终端连接列表按哪个方向排（底栏那对箭头切换）
-    conn_sort: ConnSort,
+    /// 终端连接的显示方向（上行/下行各自独立开关，至少保留一个）
+    conn_dirs: ConnDirs,
     /// 列表按什么排序（点表头切换；Flow 是采集端给的顺序）
     sort_by: SortBy,
     /// 「带宽」排序冻结下来的顺序：key → 点表头那一刻的带宽。
@@ -202,6 +307,8 @@ pub struct Sentinel {
     qa_quit_at: Option<std::time::Instant>,
     /// 标题栏左侧的应用图标。第一次画时解码，之后复用同一个纹理。
     icon_tex: Option<egui::TextureHandle>,
+    /// 进程图标缓存：exe 路径 → 纹理。`None` 表示提取失败（不再重试），退回占位图标。
+    app_icons: HashMap<String, Option<egui::TextureHandle>>,
     /// 上行灯 / 下行灯最近一次「看到数据」的时刻。None = 这段时间没动过。
     up_blink: Option<std::time::Instant>,
     down_blink: Option<std::time::Instant>,
@@ -337,7 +444,7 @@ impl Sentinel {
             owner: OwnerFilter::All,
             only_sensitive: false,
             link_hot: false,
-            conn_sort: ConnSort::default(),
+            conn_dirs: ConnDirs::default(),
             sort_by: SortBy::default(),
             rate_order: HashMap::new(),
             last_snap_ts: 0,
@@ -358,6 +465,7 @@ impl Sentinel {
                     std::time::Instant::now() + std::time::Duration::from_secs_f64(secs.max(0.0))
                 }),
             icon_tex: None,
+            app_icons: HashMap::new(),
             up_blink: None,
             down_blink: None,
             blink_fixed: std::env::var("FWMON_QA_BLINK")
@@ -397,7 +505,7 @@ impl Sentinel {
             owner: OwnerFilter::All,
             only_sensitive: false,
             link_hot: false,
-            conn_sort: ConnSort::default(),
+            conn_dirs: ConnDirs::default(),
             sort_by: SortBy::default(),
             rate_order: HashMap::new(),
             last_snap_ts: 0,
@@ -414,6 +522,7 @@ impl Sentinel {
             qa_back_at: None,
             qa_quit_at: None,
             icon_tex: None,
+            app_icons: HashMap::new(),
             up_blink: None,
             down_blink: None,
             // 测试里不读环境变量：同一份代码要跑出同样的行为
@@ -1239,14 +1348,19 @@ impl Sentinel {
                         .icon_tex
                         .get_or_insert_with(|| load_app_icon(ui.ctx()))
                         .clone();
-                    ui.add(egui::Image::new((tex.id(), egui::vec2(17.0, 17.0))));
-                    ui.add_space(6.0);
-                    ui.label(RichText::new("天网哨兵").size(12.5).color(theme::TEXT));
+                    ui.add(egui::Image::new((tex.id(), egui::vec2(20.0, 20.0))));
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("天网哨兵")
+                            .size(13.0)
+                            .strong()
+                            .color(theme::TEXT),
+                    );
                     // 域名本身就是入口：平时跟副标题同灰度，悬停提亮、光标变手型。
                     // 颜色必须在绘制前定，而悬停结果绘制后才有——所以用上一帧的
                     // 悬停状态决定这一帧的颜色，差一帧肉眼看不出来。
                     let hot = self.link_hot;
-                    let text = RichText::new("· Skynet.Club").size(10.5).color(if hot {
+                    let text = RichText::new("· Skynet.Club").size(11.0).color(if hot {
                         theme::TEXT
                     } else {
                         theme::FAINT
@@ -1265,17 +1379,13 @@ impl Sentinel {
                         crate::platform::open_url("https://skynet.club");
                     }
 
-                    ui.add_space(18.0);
-                    if choice_chip(ui, "网络", self.view == ViewKind::Network) {
+                    ui.add_space(16.0);
+                    if navtab(ui, "网络", self.view == ViewKind::Network, None) {
                         self.view = ViewKind::Network;
                     }
-                    ui.add_space(4.0);
-                    let pr_label = if self.snap.consent.is_some() {
-                        "上传授权 ●".to_string()
-                    } else {
-                        "上传授权".to_string()
-                    };
-                    if choice_chip(ui, &pr_label, self.view == ViewKind::Privacy) {
+                    ui.add_space(6.0);
+                    let badge = if self.snap.consent.is_some() { Some("1") } else { None };
+                    if navtab(ui, "上传授权", self.view == ViewKind::Privacy, badge) {
                         self.view = ViewKind::Privacy;
                     }
 
@@ -1292,18 +1402,8 @@ impl Sentinel {
                         if win_button(ui, WinBtn::Min) {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
-                        // 最小化的左边：哨兵模式按钮（文字 + 图标，和 Demo 对齐）
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new("▣ 哨兵模式").size(11.0).color(theme::OK),
-                                )
-                                .fill(theme::ROW_ALT)
-                                .min_size(vec2(78.0, 26.0)),
-                            )
-                            .on_hover_text("进入哨兵模式（不占任务栏，托盘保留入口）")
-                            .clicked()
-                        {
+                        // 最小化的左边：哨兵模式按钮（方块+圆点图标 + 文字，对齐 Demo 的 .sentinel-btn）
+                        if sentinel_button(ui) {
                             self.enter_mini(&ctx);
                         }
                     });
@@ -1330,13 +1430,24 @@ impl Sentinel {
             (screen.center().x - width / 2.0).max(8.0),
             (screen.center().y - 175.0).max(8.0),
         );
+        // 遮罩暗层（Demo 的 .overlay：rgba(7,9,7,.62)）
+        egui::Area::new(egui::Id::new("consent_overlay"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.painter().rect_filled(
+                    screen,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(7, 9, 7, 158),
+                );
+            });
         egui::Area::new(egui::Id::new("consent_modal"))
             .order(egui::Order::Foreground)
             .fixed_pos(modal_pos)
             .show(ctx, |ui| {
                 Frame::NONE
-                    .fill(theme::ROW_ALT)
-                    .stroke(Stroke::new(1.0, theme::WARN.gamma_multiply(0.85)))
+                    .fill(Color32::from_rgb(0x30, 0x34, 0x30))
+                    .stroke(Stroke::new(1.0, theme::WARN.gamma_multiply(0.75)))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(20))
                     .show(ui, |ui| {
@@ -1747,31 +1858,31 @@ impl Sentinel {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("{} 个应用联网", self.snap.apps.len()))
-                            .size(11.0)
-                            .color(theme::FAINT),
+                            .size(13.0)
+                            .strong()
+                            .color(theme::TEXT),
                     );
 
-                    ui.add_space(14.0);
+                    ui.add_space(12.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.query)
                             .hint_text("搜应用 / 厂商 / 用户")
-                            .desired_width(170.0)
+                            .desired_width(190.0)
                             .font(egui::TextStyle::Body),
                     );
-                    // 账户筛选是单选：全部 / 系统 / 用户 / 应用
-                    let mut picked_owner = None;
-                    for (label, value) in [
+                    // 账户筛选是单选：全部 / 系统 / 用户 / 应用（Demo 的 .seg 分段控件）
+                    const OWNERS: [(&str, OwnerFilter); 4] = [
                         ("全部", OwnerFilter::All),
                         ("系统", OwnerFilter::System),
                         ("用户", OwnerFilter::User),
                         ("应用", OwnerFilter::App),
-                    ] {
-                        if choice_chip(ui, label, self.owner == value) {
-                            picked_owner = Some(value);
-                        }
-                    }
-                    if let Some(v) = picked_owner {
-                        self.owner = v;
+                    ];
+                    let opts: Vec<(&str, bool)> = OWNERS
+                        .iter()
+                        .map(|(l, v)| (*l, self.owner == *v))
+                        .collect();
+                    if let Some(i) = seg_group(ui, &opts) {
+                        self.owner = OWNERS[i].1;
                     }
 
                     // 独立开关：有流量、只看敏感应用
@@ -1852,43 +1963,57 @@ impl Sentinel {
             }))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // 一律截断：长错误消息曾经把底栏右边那组控件挤掉过
-                    if let Some((msg, color)) = &self.notice {
-                        ui.add(
-                            egui::Label::new(RichText::new(msg).size(11.0).color(*color))
-                                .truncate(),
-                        );
-                    } else if let Some(err) = &self.snap.error {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("采集异常：{err}"))
-                                    .size(11.0)
-                                    .color(theme::DANGER),
-                            )
-                            .truncate(),
-                        );
+                    // 左：● 服务已连接（SYSTEM）· 状态（对齐 Demo 的 .status-left）
+                    let (dot, dot_color) = if self.helper.is_some() {
+                        ("● 服务已连接（SYSTEM）", theme::OK)
                     } else {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&self.status).size(11.0).color(theme::FAINT),
-                            )
-                            .truncate(),
+                        ("○ 服务未连接", theme::DANGER)
+                    };
+                    ui.label(RichText::new(dot).size(11.0).color(dot_color));
+                    ui.label(RichText::new("·").size(11.0).color(theme::FAINT));
+
+                    // 状态消息：notice 优先（带各自的语义色），默认状态用 Demo 的 --green。
+                    let (msg, color) = if let Some((m, c)) = &self.notice {
+                        (m.clone(), *c)
+                    } else if let Some(e) = &self.snap.error {
+                        (format!("采集异常：{e}"), theme::DANGER)
+                    } else {
+                        (self.status.clone(), theme::GREEN)
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(&msg).size(11.0).color(color)).truncate(),
+                    );
+
+                    // 右：固定说明
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("天网哨兵 · 观测与按应用拦截")
+                                .size(11.0)
+                                .color(theme::FAINT),
                         );
-                    }
+                    });
                 });
             });
     }
 
-    /// 表头上方的全机流量总览。高度正好三行列表，宽度与列表同宽——
+    /// 表头上方的全机流量总览。高度 116、宽度与列表同宽（对齐 Demo 的 .traffic-card）——
     /// 一眼看到「整机现在多忙、什么时候起过峰」，再往下看是哪个应用干的。
     fn traffic_panel(&mut self, ui: &mut Ui) {
         let width = ui.available_width();
-        let height = ROW_H * 3.0;
-        let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 116.0), Sense::hover());
         let p = ui.painter().clone();
 
-        p.rect_filled(rect, 0.0, Color32::from_rgb(0x1b, 0x1b, 0x1b));
-        p.rect_stroke(rect, 0.0, Stroke::new(1.0, theme::SEP), StrokeKind::Inside);
+        // 底色 + 底边（Demo：background #1b1e1b；border-bottom #343a34）
+        p.rect_filled(rect, 0.0, Color32::from_rgb(0x1b, 0x1e, 0x1b));
+        p.rect_stroke(
+            rect,
+            0.0,
+            Stroke::new(1.0, Color32::from_rgb(0x34, 0x3a, 0x34)),
+            StrokeKind::Inside,
+        );
+
+        // 网格 + 波形铺满整卡，标题叠在上面（Demo 的 SVG 也铺满整卡）。
+        traffic_chart(&p, rect, &self.total.up, &self.total.down);
 
         let cur_up = self.total.up.last().copied().unwrap_or(0.0);
         let cur_down = self.total.down.last().copied().unwrap_or(0.0);
@@ -1921,28 +2046,23 @@ impl Sentinel {
             Color32::from_rgb(0x7f, 0xd9, 0x9a),
         );
 
-        let chart = Rect::from_min_max(
-            pos2(rect.left(), rect.top() + 24.0),
-            pos2(rect.right(), rect.bottom()),
-        );
         if self.total.up.len() < 10 {
             p.text(
-                pos2(chart.left() + 14.0, chart.center().y),
-                Align2::LEFT_CENTER,
+                pos2(rect.left() + 14.0, rect.top() + 40.0),
+                Align2::LEFT_TOP,
                 "采集中…",
                 FontId::proportional(10.0),
                 theme::SEP,
             );
         }
-        traffic_chart(&p, chart, &self.total.up, &self.total.down);
     }
 
     fn table(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-        let wave_w = wave_width(ui.available_width());
+        let cols = layout_cols(ui.available_width());
         self.traffic_panel(ui);
         ui.add_space(6.0);
-        if let Some(next) = header_row(ui, wave_w, self.sort_by) {
+        if let Some(next) = header_row(ui, cols, self.sort_by) {
             self.sort_by = next;
             // 点「带宽」时把这一刻的数值冻下来：数字仍每秒刷新，行序不再跟着变。
             // 否则排序键是瞬时的，每秒重排一次，用户点按钮那一行已经移位了。
@@ -1976,6 +2096,20 @@ impl Sentinel {
             &self.rate_order,
         );
 
+        // 真实进程图标：只为还没见过的 exe 提取一次，之后走缓存。
+        // 提取放在滚动区外面，行渲染只读缓存，避免在行循环里借 self 改缓存。
+        {
+            let ctx = ui.ctx().clone();
+            for a in &visible {
+                if a.exe.is_empty() || self.app_icons.contains_key(&a.exe) {
+                    continue;
+                }
+                let tex = extract_exe_icon(&a.exe)
+                    .map(|img| ctx.load_texture(&a.exe, img, egui::TextureOptions::LINEAR));
+                self.app_icons.insert(a.exe.clone(), tex);
+            }
+        }
+
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1999,22 +2133,30 @@ impl Sentinel {
                     let (rect, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
 
-                    let bg = if sel {
-                        theme::ROW_SEL
+                    // 行底色对齐 Demo：默认透明露底，选中 / 阻断（含叠加）才有底色。
+                    let bg = if sel && app.blocked {
+                        Some(Color32::from_rgb(0x44, 0x30, 0x30))
+                    } else if sel {
+                        Some(theme::ROW_SEL)
                     } else if app.blocked {
-                        // 列表不再有开关，阻断状态只能靠底色说：极淡的红，不刺眼但看得出
-                        Color32::from_rgb(0x3f, 0x31, 0x31)
-                    } else if idx % 2 == 0 {
-                        theme::ROW
+                        Some(Color32::from_rgb(0x3a, 0x29, 0x29))
                     } else {
-                        theme::ROW_ALT
+                        None
                     };
-                    ui.painter().rect_filled(rect, 0.0, bg);
+                    if let Some(bg) = bg {
+                        ui.painter().rect_filled(rect, 0.0, bg);
+                    }
+                    // 底边线：Demo 的 .trow 每行都有 border-bottom #303430。
+                    ui.painter().line_segment(
+                        [pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
+                        Stroke::new(1.0, Color32::from_rgb(0x30, 0x34, 0x30)),
+                    );
                     if sel {
+                        // 选中行左缘 2px 内阴影（Demo：inset 2px 0 0 var(--green)）。
                         ui.painter().rect_filled(
                             Rect::from_min_size(rect.min, vec2(2.0, rect.height())),
                             0.0,
-                            theme::OK,
+                            theme::GREEN,
                         );
                     }
 
@@ -2117,19 +2259,29 @@ impl Sentinel {
                         clicked_row = Some(app.key.clone());
                     }
 
-                    let mut x = rect.left() + 10.0;
+                    let base = rect.left();
                     let y = rect.center().y;
 
-                    // 应用名 · 他人进程前面一个小圆点
+                    // 类型徽标独占第一列（38px），对齐 Demo 的 kind-badge 列。
+                    kind_badge(ui, app.kind, base + cols.kind_x, y);
+
+                    // 名字列：图标 + 名字 + 右侧的状态徽标（↑/链/麦摄位加）。
+                    let name_left = base + cols.name_x;
+                    let mut name_x = name_left;
+                    // 他人进程：名字列最左加一个小圆点，图标随之右移。
                     if !app.mine {
                         ui.painter()
-                            .circle_filled(pos2(x + 2.0, y), 2.6, theme::WARN);
+                            .circle_filled(pos2(name_x + 2.0, y), 2.6, theme::WARN);
+                        name_x += 10.0;
                     }
-                    let mut name_x = if app.mine { x } else { x + 10.0 };
-                    // 服务 / 应用 / 系统：类型徽标放在名字前面，名字列宽相应缩短。
-                    name_x += kind_badge(ui, app.kind, name_x, y) + 4.0;
-                    name_x += app_icon(ui, &app.name, name_x, y) + 4.0;
-                    // 监听敏感端口的应用名字用警示色，扫一眼就能挑出来
+                    name_x += app_icon(
+                        ui,
+                        self.app_icons.get(&app.exe).and_then(|t| t.as_ref()),
+                        &app.name,
+                        name_x,
+                        y,
+                    ) + 4.0;
+                    // 监听敏感端口的应用名字用警示色，扫一眼就能挑出来。
                     let has_risk = app
                         .listen_ports
                         .iter()
@@ -2141,18 +2293,10 @@ impl Sentinel {
                     } else {
                         theme::TEXT
                     };
-                    cell_text(
-                        ui,
-                        name_x,
-                        y,
-                        C_NAME - (name_x - x) - 6.0,
-                        &app.name,
-                        name_color,
-                        false,
-                        12.0,
-                    );
+                    let name_text_w = (name_left + cols.name_w - name_x - 6.0).max(0.0);
+                    cell_text(ui, name_x, y, name_text_w, &app.name, name_color, false, 12.0);
                     if !app.blocked {
-                        let mut ix = x + C_NAME - 4.0;
+                        let mut ix = name_left + cols.name_w - 6.0;
                         let p = ui.painter();
                         let pu = self.priv_ui.get(&app.key).copied().unwrap_or_default();
                         if !pu.upload_allowed {
@@ -2211,13 +2355,12 @@ impl Sentinel {
                             }
                         }
                     }
-                    x += C_NAME;
 
                     cell_text(
                         ui,
-                        x,
+                        base + cols.vendor_x,
                         y,
-                        C_VENDOR - 8.0,
+                        cols.vendor_w - 8.0,
                         if app.vendor == "未知" {
                             "—"
                         } else {
@@ -2227,49 +2370,59 @@ impl Sentinel {
                         false,
                         11.5,
                     );
-                    x += C_VENDOR;
 
                     // 表格里只显示账户名，域名在详情卡里给全；
                     // 否则每行都是同一个被截断的 "SKYNET-CLUB.."，纯噪音。
                     cell_text(
                         ui,
-                        x,
+                        base + cols.user_x,
                         y,
-                        C_USER - 8.0,
+                        cols.user_w - 8.0,
                         short_user(&app.user),
                         if app.mine { theme::DIM } else { theme::WARN },
                         false,
                         11.5,
                     );
-                    x += C_USER;
 
+                    // 端口 / 上行 / 下行 / 带宽：右对齐等宽，与 Demo 的 .cell-num 一致。
                     let ports = ports_text(app);
-                    cell_text(ui, x, y, C_PORT - 8.0, &ports, theme::DIM, false, 11.5);
-                    x += C_PORT;
-
+                    cell_num(ui, base + cols.port_x, y, cols.port_w - 6.0, &ports, theme::DIM);
                     let (up_v, up_u) = human_rate(app.up_bps);
                     let (dn_v, dn_u) = human_rate(app.down_bps);
                     let (bw_v, bw_u) = human_rate(app.bps());
-                    cell_num(ui, x, y, C_UP - 6.0, &format!("{up_v} {up_u}"), theme::DIM);
-                    x += C_UP;
                     cell_num(
                         ui,
-                        x,
+                        base + cols.up_x,
                         y,
-                        C_DOWN - 6.0,
+                        cols.up_w - 6.0,
+                        &format!("{up_v} {up_u}"),
+                        theme::DIM,
+                    );
+                    cell_num(
+                        ui,
+                        base + cols.down_x,
+                        y,
+                        cols.down_w - 6.0,
                         &format!("{dn_v} {dn_u}"),
                         theme::DIM,
                     );
-                    x += C_DOWN;
-                    cell_num(ui, x, y, C_BW - 6.0, &format!("{bw_v} {bw_u}"), theme::TEXT);
-                    x += C_BW;
+                    cell_num(
+                        ui,
+                        base + cols.bw_x,
+                        y,
+                        cols.bw_w - 6.0,
+                        &format!("{bw_v} {bw_u}"),
+                        theme::TEXT,
+                    );
 
                     let wave_rect = Rect::from_min_size(
-                        pos2(x + 2.0, rect.top() + 5.0),
-                        vec2(wave_w - 8.0, ROW_H - 10.0),
+                        pos2(base + cols.wave_x + 2.0, rect.top() + 5.0),
+                        vec2(cols.wave_w - 8.0, ROW_H - 10.0),
                     );
                     match self.waves.get(&app.key) {
-                        Some(w) if w.up.len() > 2 => sparkline(ui, wave_rect, &w.up, &w.down),
+                        Some(w) if w.up.len() > 2 => {
+                            sparkline(ui, wave_rect, &w.up, &w.down, app.blocked)
+                        }
                         _ => {
                             ui.painter().text(
                                 pos2(wave_rect.left(), wave_rect.center().y),
@@ -2280,8 +2433,6 @@ impl Sentinel {
                             );
                         }
                     }
-                    x += wave_w;
-                    let _ = x;
 
                     // 被阻断的行在波形右侧给一个极小的红点，滚动时也能扫到
                     if app.blocked {
@@ -2366,15 +2517,19 @@ impl Sentinel {
                                 .truncate(),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                // 手绘的关闭叉：不依赖任何字形，跨平台一致
+                                // 手绘的关闭叉（Demo 的 .icon-btn 24×24）：不依赖任何字形，跨平台一致
                                 let (rect, resp) =
-                                    ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                                    ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
                                 let c = if resp.hovered() {
                                     theme::TEXT
                                 } else {
                                     theme::FAINT
                                 };
-                                let r = rect.shrink(4.5);
+                                if resp.hovered() {
+                                    ui.painter().rect_filled(rect, CornerRadius::same(4), theme::FIELD);
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                let r = rect.shrink(7.0);
                                 let stroke = Stroke::new(1.4, c);
                                 ui.painter()
                                     .line_segment([r.left_top(), r.right_bottom()], stroke);
@@ -2388,13 +2543,13 @@ impl Sentinel {
                         ui.add_space(2.0);
                         let sub = format!("{} · {}", app.vendor, app.user);
                         ui.horizontal(|ui| {
-                            let (label, color) = kind_style(app.kind);
+                            let (label, fg, base) = kind_style(app.kind);
                             egui::Frame::NONE
-                                .fill(color.gamma_multiply(0.16))
+                                .fill(base.gamma_multiply(0.12))
                                 .corner_radius(CornerRadius::same(3))
                                 .inner_margin(Margin::symmetric(5, 1))
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new(label).size(10.0).color(color));
+                                    ui.label(RichText::new(label).size(10.5).color(fg));
                                 });
                             if app.blocked {
                                 egui::Frame::NONE
@@ -2446,6 +2601,11 @@ impl Sentinel {
 
                         ui.add_space(10.0);
                         kv_sep(ui);
+                        kv(
+                            ui,
+                            "发布者",
+                            if app.vendor == "未知" { "—" } else { &app.vendor },
+                        );
                         kv(ui, "可执行文件", &short_exe(&app.exe));
                         kv(
                             ui,
@@ -2536,9 +2696,10 @@ impl Sentinel {
                                 if pref.upload_limit.is_some() {
                                     ui.horizontal(|ui| {
                                         ui.add_space(2.0);
+                                        ui.spacing_mut().item_spacing.x = 5.0;
                                         for r in [1u32, 10, 50] {
                                             let active = pref.upload_limit == Some(r);
-                                            if choice_chip(ui, &format!("{r} KB/s"), active) {
+                                            if limit_chip(ui, &format!("{r} KB/s"), active) {
                                                 pref.upload_limit = Some(r);
                                                 pref_changed = true;
                                             }
@@ -2620,86 +2781,72 @@ impl Sentinel {
                     app.conn_list.iter().filter(|c| c.proto == "tcp").collect();
                 let mut udp: Vec<&Conn> =
                     app.conn_list.iter().filter(|c| c.proto != "tcp").collect();
-                // 排序方向由底栏那对箭头决定：点 ↑ 谁在上传最多排最前，点 ↓ 按下行
-                let busy = |a: &&Conn, b: &&Conn| match self.conn_sort {
-                    ConnSort::Up => b.up_bps.total_cmp(&a.up_bps),
-                    ConnSort::Down => b.down_bps.total_cmp(&a.down_bps),
+                // 排序由方向开关决定：两盏都亮按上下行合计，只亮一盏就按那一个方向。
+                let busy = |a: &&Conn, b: &&Conn| {
+                    let ka = conn_metric(a, self.conn_dirs);
+                    let kb = conn_metric(b, self.conn_dirs);
+                    kb.total_cmp(&ka)
                 };
                 tcp.sort_by(busy);
                 udp.sort_by(busy);
 
-                // 一行装三样：连接标签、tcp/udp 切换按钮（点一下换一边）、右端的方向控件。
-                // 方向控件用 right_to_left 贴右缘——详情卡的内容宽度就等于 terminal 窗体的宽度，
-                // 所以它的右端和窗体的右边框是同一条竖线。
+                // 终端窗体：头部（TCP/UDP 开关 + 方向灯）和连接行包在同一块绿底里，
+                // 对齐 Demo 的 .terminal-panel（head 和 body 一起）。
+                const TERM_HEAD_H: f32 = 24.0;
+                const TERM_HEAD_BODY_GAP: f32 = 6.0;
+                const TERM_FRAME_V: f32 = 12.0;
+                // 头部也进窗体后，连接区高度 = 剩余高度 − 头部 − 头/体间距 − 窗体上下内边距。
+                let body_h = (ui.available_height()
+                    - TERM_FRAME_V
+                    - TERM_HEAD_H
+                    - TERM_HEAD_BODY_GAP)
+                    .max(MIN_TERM_BODY_H);
+
                 let mut new_tab: Option<ConnTab> = None;
-                let mut set_sort: Option<ConnSort> = None;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    let tcp_active = self.conn_tab == ConnTab::Tcp;
-                    if choice_chip(ui, &format!("TCP {}", tcp.len()), tcp_active) {
-                        new_tab = Some(ConnTab::Tcp);
-                    }
-                    if choice_chip(ui, &format!("UDP {}", udp.len()), !tcp_active) {
-                        new_tab = Some(ConnTab::Udp);
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
+                let mut toggle_dir: Option<Dir> = None;
+                terminal_frame().show(ui, |ui| {
+                    // 头部：TCP/UDP 分段开关占一半宽，两盏方向灯各占四分之一（2fr 1fr 1fr）。
+                    let head_w = ui.available_width();
+                    let gap = 5.0;
+                    let seg_w = (head_w - 2.0 * gap) * 0.5;
+                    let dir_w = (head_w - 2.0 * gap) * 0.25;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        if let Some(t) = proto_switch(ui, self.conn_tab, tcp.len(), udp.len(), seg_w) {
+                            new_tab = Some(t);
+                        }
                         let now = std::time::Instant::now();
                         let fixed = self.blink_fixed;
-                        let down = if fixed > 0.0 {
-                            fixed
-                        } else {
-                            blink_level(self.down_blink, now)
-                        };
                         let up = if fixed > 0.0 {
                             fixed
                         } else {
                             blink_level(self.up_blink, now)
                         };
-                        if dir_chip(
-                            ui,
-                            "下行",
-                            self.conn_sort == ConnSort::Down,
-                            Color32::from_rgb(0x7f, 0xd9, 0x9a),
-                            down,
-                        ) {
-                            set_sort = Some(ConnSort::Down);
+                        let down = if fixed > 0.0 {
+                            fixed
+                        } else {
+                            blink_level(self.down_blink, now)
+                        };
+                        if term_dir_button(ui, Dir::Up, self.conn_dirs.up, TERM_UP, up, dir_w) {
+                            toggle_dir = Some(Dir::Up);
                         }
-                        ui.add_space(5.0);
-                        if dir_chip(
-                            ui,
-                            "上行",
-                            self.conn_sort == ConnSort::Up,
-                            Color32::from_rgb(0xff, 0x9a, 0x8a),
-                            up,
-                        ) {
-                            set_sort = Some(ConnSort::Up);
+                        if term_dir_button(ui, Dir::Down, self.conn_dirs.down, TERM_DOWN, down, dir_w) {
+                            toggle_dir = Some(Dir::Down);
                         }
                     });
-                });
-                if let Some(t) = new_tab {
-                    self.conn_tab = t;
-                }
-                if let Some(s) = set_sort {
-                    self.conn_sort = s;
-                }
-                ui.add_space(4.0);
+                    ui.add_space(TERM_HEAD_BODY_GAP);
 
-                let shown: &[&Conn] = if self.conn_tab == ConnTab::Tcp {
-                    &tcp
-                } else {
-                    &udp
-                };
-                let empty_hint = match self.conn_tab {
-                    ConnTab::Tcp => "  没有 tcp 连接",
-                    ConnTab::Udp => "  没有 udp 连接",
-                };
+                    let shown: &[&Conn] = if self.conn_tab == ConnTab::Tcp {
+                        &tcp
+                    } else {
+                        &udp
+                    };
+                    let empty_hint = match self.conn_tab {
+                        ConnTab::Tcp => "  没有 tcp 连接",
+                        ConnTab::Udp => "  没有 udp 连接",
+                    };
 
-                // 终端填满分割线以下的剩余高度，而不是写死 12 行再在底部留一大块空白。
-                // terminal_frame 的上下内边距各 6px，裁掉后内容区高度就正好抵到卡片底边。
-                const TERM_FRAME_V: f32 = 12.0;
-                let body_h = (ui.available_height() - TERM_FRAME_V).max(MIN_TERM_BODY_H);
-                terminal_frame().show(ui, |ui| {
+                    // 连接行填满头部以下的剩余高度，而不是写死行数再在底部留一大块空白。
                     // UDP 没有数据时也占满整宽，不能缩成一行文字的宽度。
                     let full_w = ui.available_width();
                     ui.set_min_width(full_w);
@@ -2722,12 +2869,21 @@ impl Sentinel {
                             .show_rows(ui, CONN_ROW_H, shown.len(), |ui, range| {
                                 for i in range {
                                     if let Some(c) = shown.get(i) {
-                                        conn_row(ui, c, self.conn_sort);
+                                        conn_row(ui, c);
                                     }
                                 }
                             });
                     }
                 });
+                if let Some(t) = new_tab {
+                    self.conn_tab = t;
+                }
+                if let Some(d) = toggle_dir {
+                    match self.conn_dirs.toggle(d) {
+                        Some(next) => self.conn_dirs = next,
+                        None => self.notice = Some(("至少保留一个方向显示".into(), theme::WARN)),
+                    }
+                }
             });
 
         // 闭包内只置标志，动作在这里做：避免在 UI 闭包里反复借 self。
@@ -2873,25 +3029,172 @@ fn decode_icon(png_bytes: &[u8]) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied([w, h], got))
 }
 
+/// 从可执行文件提取真实进程图标（Windows Shell API）。
+/// 返回 RGBA；拿不到（文件不存在、无颜色位图）就返回 None，上层退回占位图标。
+#[cfg(windows)]
+fn extract_exe_icon(exe: &str) -> Option<egui::ColorImage> {
+    use std::mem::{size_of, zeroed};
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+    use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+    use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON};
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+
+    let wide: Vec<u16> = exe.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut shfi: SHFILEINFOW = unsafe { zeroed() };
+    let ret = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut shfi),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_SMALLICON,
+        )
+    };
+    if ret == 0 || shfi.hIcon.0.is_null() {
+        return None;
+    }
+    let hicon = shfi.hIcon;
+
+    let mut info: ICONINFO = unsafe { zeroed() };
+    if unsafe { GetIconInfo(hicon, &mut info) }.is_err() {
+        let _ = unsafe { DestroyIcon(hicon) };
+        return None;
+    }
+    // 只有单色图标时 hbmColor 为空，少见；这种退回占位即可。
+    if info.hbmColor.0.is_null() {
+        unsafe {
+            let _ = DeleteObject(info.hbmMask.into());
+            let _ = DestroyIcon(hicon);
+        }
+        return None;
+    }
+
+    let mut bmp: BITMAP = unsafe { zeroed() };
+    unsafe {
+        GetObjectW(
+            info.hbmColor.into(),
+            size_of::<BITMAP>() as i32,
+            Some(&mut bmp as *mut _ as *mut core::ffi::c_void),
+        );
+    }
+    let w = bmp.bmWidth;
+    let h = bmp.bmHeight.abs();
+    if w <= 0 || h <= 0 || w > 256 || h > 256 {
+        unsafe {
+            let _ = DeleteObject(info.hbmColor.into());
+            let _ = DeleteObject(info.hbmMask.into());
+            let _ = DestroyIcon(hicon);
+        }
+        return None;
+    }
+
+    let hdc = unsafe { CreateCompatibleDC(None) };
+    if hdc.0.is_null() {
+        unsafe {
+            let _ = DeleteObject(info.hbmColor.into());
+            let _ = DeleteObject(info.hbmMask.into());
+            let _ = DestroyIcon(hicon);
+        }
+        return None;
+    }
+
+    let mut bih: BITMAPINFOHEADER = unsafe { zeroed() };
+    bih.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    bih.biWidth = w;
+    bih.biHeight = -h; // 顶向下，GetDIBits 直接给出正向行序
+    bih.biPlanes = 1;
+    bih.biBitCount = 32;
+    bih.biCompression = BI_RGB.0;
+    let mut bi: BITMAPINFO = unsafe { zeroed() };
+    bi.bmiHeader = bih;
+
+    // 颜色位图：32bpp，内存序 BGRA。
+    let mut color = vec![0u8; (w * h * 4) as usize];
+    unsafe {
+        GetDIBits(
+            hdc,
+            info.hbmColor,
+            0,
+            h as u32,
+            Some(color.as_mut_ptr() as *mut core::ffi::c_void),
+            &mut bi,
+            DIB_RGB_COLORS,
+        );
+    }
+
+    // 遮罩位图：1bpp，行按 DWORD 对齐。1 = 不透明。
+    let mut bih_m = bih;
+    bih_m.biBitCount = 1;
+    let mut bi_m = bi;
+    bi_m.bmiHeader = bih_m;
+    let mask_stride = ((w + 31) / 32 * 4) as usize;
+    let mut mask = vec![0u8; mask_stride * h as usize];
+    unsafe {
+        GetDIBits(
+            hdc,
+            info.hbmMask,
+            0,
+            h as u32,
+            Some(mask.as_mut_ptr() as *mut core::ffi::c_void),
+            &mut bi_m,
+            DIB_RGB_COLORS,
+        );
+    }
+
+    unsafe {
+        let _ = DeleteDC(hdc);
+        let _ = DeleteObject(info.hbmColor.into());
+        let _ = DeleteObject(info.hbmMask.into());
+        let _ = DestroyIcon(hicon);
+    }
+
+    // BGRA → RGBA，alpha 取自遮罩。
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let src = (y * w as usize + x) * 4;
+            let bit = (mask[y * mask_stride + x / 8] >> (7 - (x % 8))) & 1;
+            let dst = (y * w as usize + x) * 4;
+            rgba[dst] = color[src + 2]; // R
+            rgba[dst + 1] = color[src + 1]; // G
+            rgba[dst + 2] = color[src]; // B
+            rgba[dst + 3] = if bit != 0 { 255 } else { 0 };
+        }
+    }
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [w as usize, h as usize],
+        &rgba,
+    ))
+}
+
+#[cfg(not(windows))]
+fn extract_exe_icon(_exe: &str) -> Option<egui::ColorImage> {
+    None
+}
+
 /// 画表头，返回被点中的排序列（没点返回 None）。
 ///
 /// 只有「应用」和「带宽」两列可点：前者按名字排，后者按当前带宽排；
 /// 再点一次回到默认的累计流量顺序。
-fn header_row(ui: &mut Ui, wave_w: f32, sort: SortBy) -> Option<SortBy> {
+fn header_row(ui: &mut Ui, cols: Cols, sort: SortBy) -> Option<SortBy> {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 31.0), Sense::hover());
     ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(0x33, 0x37, 0x33));
     let y = rect.center().y;
-    let mut x = rect.left() + PAD_L;
+    let base = rect.left();
     let mut clicked = None;
 
-    for (label, w, right, col) in [
-        ("进程 / 服务", C_NAME, false, Some(SortBy::Name)),
-        ("厂商", C_VENDOR, false, None),
-        ("用户", C_USER, false, None),
-        ("端口", C_PORT, false, None),
-        ("上行", C_UP, true, None),
-        ("下行", C_DOWN, true, None),
-        ("带宽", C_BW, true, Some(SortBy::Rate)),
+    for (x, w, label, right, col) in [
+        (cols.name_x, cols.name_w, "进程 / 服务", false, Some(SortBy::Name)),
+        (cols.vendor_x, cols.vendor_w, "厂商", false, None),
+        (cols.user_x, cols.user_w, "用户", false, None),
+        (cols.port_x, cols.port_w, "端口", true, None),
+        (cols.up_x, cols.up_w, "上行", true, None),
+        (cols.down_x, cols.down_w, "下行", true, None),
+        (cols.bw_x, cols.bw_w, "带宽", true, Some(SortBy::Rate)),
     ] {
         let active = col.is_some() && col == Some(sort);
         let color = if active { theme::TEXT } else { theme::FAINT };
@@ -2900,13 +3203,13 @@ fn header_row(ui: &mut Ui, wave_w: f32, sort: SortBy) -> Option<SortBy> {
         } else {
             Align2::LEFT_CENTER
         };
-        let px = if right { x + w - 6.0 } else { x };
+        let px = if right { base + x + w - 6.0 } else { base + x };
         ui.painter()
-            .text(pos2(px, y), align, label, FontId::proportional(10.5), color);
+            .text(pos2(px, y), align, label, FontId::proportional(11.0), color);
 
         if let Some(target) = col {
             // 可点列整段都是热区，不用瞄准文字
-            let hit = Rect::from_min_size(pos2(x, rect.top()), vec2(w, rect.height()));
+            let hit = Rect::from_min_size(pos2(base + x, rect.top()), vec2(w, rect.height()));
             let resp = ui.interact(hit, ui.id().with(("head", label)), Sense::click());
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -2924,19 +3227,16 @@ fn header_row(ui: &mut Ui, wave_w: f32, sort: SortBy) -> Option<SortBy> {
             }
             if active {
                 // 排序标记紧挨着列名：左对齐列放文字右边，右对齐列放文字左边。
-                // 原来右对齐列写成 px + 6，直接画到列外面去了（压到"网络占用"标题上）。
                 let mx = if right { px - 24.0 } else { px + 24.0 };
                 sort_mark(ui.painter(), mx, y, target == SortBy::Name, theme::TEXT);
             }
         }
-        x += w;
     }
-    let _ = wave_w;
     ui.painter().text(
-        pos2(x + 12.0, y),
+        pos2(base + cols.wave_x, y),
         Align2::LEFT_CENTER,
         "网络占用（近 1 分钟）",
-        FontId::proportional(10.5),
+        FontId::proportional(11.0),
         theme::FAINT,
     );
     clicked
@@ -2954,36 +3254,84 @@ fn sort_mark(p: &egui::Painter, x: f32, y: f32, ascending: bool, color: Color32)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn kind_style(kind: AppKind) -> (&'static str, Color32) {
+/// 类型徽标的 (标签, 文字色, 底/边基准色)。对齐 Demo 的 .kind-app/.kind-svc/.kind-sys。
+fn kind_style(kind: AppKind) -> (&'static str, Color32, Color32) {
     match kind {
-        AppKind::App => ("应用", theme::OK),
-        AppKind::Service => ("服务", theme::ACCENT),
-        AppKind::System => ("系统", theme::WARN),
+        AppKind::App => (
+            "应用",
+            Color32::from_rgb(0xb8, 0xd8, 0xae),
+            Color32::from_rgb(0x8f, 0xc9, 0x9b),
+        ),
+        AppKind::Service => (
+            "服务",
+            Color32::from_rgb(0xe0, 0xc2, 0x7c),
+            Color32::from_rgb(0xe0, 0xa9, 0x4a),
+        ),
+        AppKind::System => (
+            "系统",
+            Color32::from_rgb(0xb6, 0xc6, 0xde),
+            Color32::from_rgb(0x91, 0xb6, 0xe2),
+        ),
     }
 }
 
 /// 表格行里的紧凑类型徽标。返回它占用的宽度（含徽标本身）。
 fn kind_badge(ui: &Ui, kind: AppKind, x: f32, y: f32) -> f32 {
-    let (label, color) = kind_style(kind);
-    let font = FontId::proportional(9.0);
+    let (label, fg, base) = kind_style(kind);
+    let font = FontId::proportional(10.5);
     let tw = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), font.clone(), color)
+        .layout_no_wrap(label.to_owned(), font.clone(), fg)
         .size()
         .x;
-    let w = tw + 8.0;
-    let h = 14.0;
+    let w = tw + 10.0; // padding 0 5px
+    let h = 15.0;
     let rect = Rect::from_min_size(pos2(x, y - h * 0.5), vec2(w, h));
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(3), color.gamma_multiply(0.16));
-    p.text(rect.center(), Align2::CENTER_CENTER, label, font, color);
+    p.rect_filled(rect, CornerRadius::same(3), base.gamma_multiply(0.12));
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(3),
+        Stroke::new(1.0, base.gamma_multiply(0.25)),
+        StrokeKind::Inside,
+    );
+    p.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
     w
 }
 
-#[allow(clippy::too_many_arguments)]
-fn app_icon(ui: &Ui, name: &str, x: f32, y: f32) -> f32 {
+/// 名字列里的应用图标：有真实进程图标就用纹理，没有就退回按名字配色的占位。
+fn app_icon(ui: &Ui, tex: Option<&egui::TextureHandle>, name: &str, x: f32, y: f32) -> f32 {
+    let r = Rect::from_center_size(pos2(x + 9.0, y), vec2(18.0, 18.0));
+    let p = ui.painter();
+    match tex {
+        Some(t) => {
+            p.image(
+                t.id(),
+                r,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        None => {
+            let (bg, glyph, fg) = placeholder_icon(name);
+            p.rect_filled(r, CornerRadius::same(4), bg);
+            let size = if glyph.len() > 2 { 7.5 } else { 10.0 };
+            p.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                glyph,
+                FontId::proportional(size),
+                fg,
+            );
+        }
+    }
+    21.0
+}
+
+/// 占位图标的配色与字形（真实图标提取不到时用）。按常见进程名给一眼可辨的记号。
+fn placeholder_icon(name: &str) -> (Color32, &'static str, Color32) {
     let lower = name.to_lowercase();
-    let (bg, glyph, fg) = if lower.contains("chrome") {
+    if lower.contains("chrome") {
         (Color32::from_rgb(0x2b, 0x5a, 0x3a), "C", Color32::from_rgb(0xf3, 0xf5, 0xf2))
     } else if lower.contains("weixin") || lower.contains("wechat") {
         (Color32::from_rgb(0x07, 0xc1, 0x60), "微", Color32::WHITE)
@@ -3003,19 +3351,7 @@ fn app_icon(ui: &Ui, name: &str, x: f32, y: f32) -> f32 {
         (Color32::from_rgb(0x3a, 0x46, 0x58), "系", Color32::from_rgb(0xdf, 0xe8, 0xf5))
     } else {
         (Color32::from_rgb(0x44, 0x50, 0x4a), "▣", Color32::from_rgb(0xd7, 0xe2, 0xd8))
-    };
-    let r = Rect::from_center_size(pos2(x + 9.0, y), vec2(18.0, 18.0));
-    let p = ui.painter();
-    p.rect_filled(r, CornerRadius::same(4), bg);
-    let size = if glyph.len() > 2 { 7.5 } else { 10.0 };
-    p.text(
-        r.center(),
-        Align2::CENTER_CENTER,
-        glyph,
-        FontId::proportional(size),
-        fg,
-    );
-    21.0
+    }
 }
 
 fn cell_text(ui: &Ui, x: f32, y: f32, w: f32, text: &str, color: Color32, right: bool, size: f32) {
@@ -3078,34 +3414,34 @@ fn fit_text(s: &str, w: f32, size: f32) -> String {
     out
 }
 
-fn sparkline(ui: &Ui, rect: Rect, up: &[f64], down: &[f64]) {
+fn sparkline(ui: &Ui, rect: Rect, up: &[f64], down: &[f64], blocked: bool) {
     let painter = ui.painter();
-    painter.line_segment(
-        [rect.left_bottom(), rect.right_bottom()],
-        Stroke::new(1.0, theme::SEP),
-    );
+    // Demo 的 .wave：单条折线，正常蓝 #7fa8d9，被拦截红 #c98787。
+    let color = if blocked {
+        Color32::from_rgb(0xc9, 0x87, 0x87)
+    } else {
+        Color32::from_rgb(0x7f, 0xa8, 0xd9)
+    };
     let max = up
         .iter()
         .chain(down.iter())
         .fold(1024.0_f64, |a, b| a.max(*b));
     let step = rect.width() / (WAVE_LEN - 1) as f32;
-
-    for (vals, color) in [(up, theme::ACCENT), (down, theme::OK)] {
-        let n = vals.len();
-        if n < 2 {
-            continue;
+    let n = up.len();
+    if n < 2 {
+        return;
+    }
+    // 右对齐：最新采样永远贴着右边，数据不够时左边留白，波形不会横向伸缩。
+    let x0 = rect.right() - (n - 1) as f32 * step;
+    let mut prev: Option<Pos2> = None;
+    for i in 0..n {
+        let v = up[i] + down[i];
+        let h = ((v / max).clamp(0.0, 1.0) as f32) * rect.height();
+        let p = pos2(x0 + i as f32 * step, rect.bottom() - h);
+        if let Some(q) = prev {
+            painter.line_segment([q, p], Stroke::new(1.2, color));
         }
-        // 右对齐：最新采样永远贴着右边，数据不够时左边留白，波形不会横向伸缩。
-        let x0 = rect.right() - (n - 1) as f32 * step;
-        let mut prev: Option<Pos2> = None;
-        for (i, v) in vals.iter().enumerate() {
-            let h = ((v / max).clamp(0.0, 1.0) as f32) * rect.height();
-            let p = pos2(x0 + i as f32 * step, rect.bottom() - h);
-            if let Some(q) = prev {
-                painter.line_segment([q, p], Stroke::new(1.2, color));
-            }
-            prev = Some(p);
-        }
+        prev = Some(p);
     }
 }
 
@@ -3147,17 +3483,26 @@ fn rate_line(p: &egui::Painter, block: Rect, row: usize, label: &str, bps: f64, 
 /// 归一化用窗口内峰值，不写绝对刻度：这是「波动记录仪」，看的是形状和相对高低；
 /// 绝对数在上面一行用等宽字写着，两边各司其职。
 fn traffic_chart(p: &egui::Painter, rect: Rect, up: &[f64], down: &[f64]) {
-    for f in [0.25, 0.5, 0.75] {
-        let y = rect.bottom() - rect.height() * f;
+    // 网格：Demo 用 33×23 的十字网格（在 1000×116 的 viewBox 里），换算到实际卡片。
+    let grid = Color32::from_rgb(0x25, 0x2b, 0x25);
+    let cell_w = rect.width() / 30.0;
+    let cell_h = rect.height() / 5.0;
+    let mut gx = rect.left();
+    while gx <= rect.right() {
         p.line_segment(
-            [pos2(rect.left(), y), pos2(rect.right(), y)],
-            Stroke::new(1.0, theme::SEP.gamma_multiply(0.45)),
+            [pos2(gx, rect.top()), pos2(gx, rect.bottom())],
+            Stroke::new(1.0, grid),
         );
+        gx += cell_w;
     }
-    p.line_segment(
-        [rect.left_bottom(), rect.right_bottom()],
-        Stroke::new(1.0, theme::SEP),
-    );
+    let mut gy = rect.top();
+    while gy <= rect.bottom() {
+        p.line_segment(
+            [pos2(rect.left(), gy), pos2(rect.right(), gy)],
+            Stroke::new(1.0, grid),
+        );
+        gy += cell_h;
+    }
 
     let max = up
         .iter()
@@ -3165,7 +3510,11 @@ fn traffic_chart(p: &egui::Painter, rect: Rect, up: &[f64], down: &[f64]) {
         .fold(1024.0_f64, |a, b| a.max(*b));
     let step = rect.width() / (WAVE_LEN - 1) as f32;
 
-    for (vals, color) in [(up, theme::ACCENT), (down, theme::OK)] {
+    // Demo 的 polyline：上行 #8fb3dd 宽 1.4，下行 #9bc9a9 宽 1.2。
+    for (vals, color, width) in [
+        (up, Color32::from_rgb(0x8f, 0xb3, 0xdd), 1.4_f32),
+        (down, Color32::from_rgb(0x9b, 0xc9, 0xa9), 1.2_f32),
+    ] {
         let n = vals.len();
         if n < 2 {
             continue;
@@ -3176,7 +3525,7 @@ fn traffic_chart(p: &egui::Painter, rect: Rect, up: &[f64], down: &[f64]) {
             let h = ((v / max).clamp(0.0, 1.0) as f32) * rect.height();
             let pt = pos2(x0 + i as f32 * step, rect.bottom() - h);
             if let Some(q) = prev {
-                p.line_segment([q, pt], Stroke::new(1.4, color));
+                p.line_segment([q, pt], Stroke::new(width, color));
             }
             prev = Some(pt);
         }
@@ -3233,11 +3582,11 @@ fn short_exe(exe: &str) -> String {
     s
 }
 
-/// 详情卡里的「终端」窗体：比面板深一档的底 + 一道细边，靠等宽字体和紧行距成像。
+/// 详情卡里的「终端」窗体：比面板深一档的底（对齐 Demo 的 .terminal-panel，无描边，
+/// 顶部的分割线由上面的 separator 给出），靠等宽字体和紧行距成像。
 fn terminal_frame() -> Frame {
     Frame::NONE
         .fill(MATRIX_BG)
-        .stroke(Stroke::new(1.0, MATRIX_DIM.gamma_multiply(0.55)))
         .inner_margin(Margin::symmetric(7, 6))
 }
 
@@ -3472,47 +3821,140 @@ fn lamp_color(dir: Color32, blink: f32) -> Color32 {
     mix_color(LAMP_OFF, lit, blink.clamp(0.0, 1.0))
 }
 
-/// 底栏的方向指示：一个小灯 + 文字，纯文字可点，没有按钮的框和底色。
-///
-/// 灯：当前终端按哪个方向排就亮绿，另一个是深灰。
-/// 文字：当前方向满亮，另一个淡一档。
-fn dir_chip(ui: &mut Ui, label: &str, selected: bool, color: Color32, blink: f32) -> bool {
-    let font = FontId::proportional(10.5);
-    // 先量文字宽度：控件按「灯 + 文字」的实际宽度分配，
-    // 文字右端才能真的贴住控件右边界（写死宽度的话右边会留一截空白，
-    // 看着就跟上面的 terminal 窗体对不齐了）。
-    let tw = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font.clone(), color)
-        .size()
-        .x;
-    let (rect, resp) = ui.allocate_exact_size(vec2(tw + 13.0, 16.0), Sense::click());
+/// TCP/UDP 分段开关：会滑动的滑块 + 两个等宽标签，点哪边滑到哪边。
+fn proto_switch(ui: &mut Ui, tab: ConnTab, tcp_n: usize, udp_n: usize, w: f32) -> Option<ConnTab> {
+    let h = 24.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    let half = rect.width() / 2.0;
     let p = ui.painter();
-    let cy = rect.center().y;
-    // 灯只表达「这个方向有没有在动」：
-    //   熄灭（深灰）= 没数据；亮起（浅蓝 / 浅绿）= 刚有数据，闪一下再灭。
-    // 「当前按哪个方向排」由文字亮度表达（选中满亮、未选压暗），不占灯。
-    let lamp = lamp_color(color, blink);
-    let c = pos2(rect.left() + 4.0, cy);
-    if blink > 0.02 {
-        // 光晕：两层——外圈散、内圈紧。单层要么像描边、要么糊成一块。
-        p.circle_filled(c, 2.6 + 3.2 * blink, color.gamma_multiply(0.14 * blink));
-        p.circle_filled(c, 2.6 + 1.9 * blink, color.gamma_multiply(0.28 * blink));
+
+    // 外框 + 底色（对齐 Demo 的 .proto-switch）
+    p.rect(
+        rect,
+        CornerRadius::same(4),
+        Color32::from_rgb(0x15, 0x1a, 0x15),
+        Stroke::new(1.0, Color32::from_rgb(0x25, 0x2c, 0x25)),
+        StrokeKind::Inside,
+    );
+
+    // 滑块：t=1 在左（TCP）、t=0 在右（UDP），沿用 egui 自带的缓动。
+    let t = ui.ctx().animate_bool(resp.id, tab == ConnTab::Tcp);
+    let tcp_x = rect.left() + 2.0;
+    let udp_x = rect.left() + half;
+    let thumb_x = udp_x + (tcp_x - udp_x) * t;
+    let thumb = Rect::from_min_size(pos2(thumb_x, rect.top() + 2.0), vec2(half - 2.0, h - 4.0));
+    p.rect(
+        thumb,
+        CornerRadius::same(3),
+        Color32::from_rgb(0x26, 0x33, 0x29),
+        Stroke::new(1.0, Color32::from_rgb(0x8f, 0xc9, 0x9b).gamma_multiply(0.45)),
+        StrokeKind::Inside,
+    );
+
+    // 两个标签 + 命中检测
+    let items = [
+        (ConnTab::Tcp, format!("TCP {tcp_n}")),
+        (ConnTab::Udp, format!("UDP {udp_n}")),
+    ];
+    let hover_pos = resp.hover_pos();
+    for (i, (tab_i, label)) in items.iter().enumerate() {
+        let seg_rect = Rect::from_min_size(
+            pos2(rect.left() + i as f32 * half, rect.top()),
+            vec2(half, h),
+        );
+        let hovered = hover_pos.is_some_and(|hp| seg_rect.contains(hp));
+        let fg = if *tab_i == tab {
+            Color32::from_rgb(0xd5, 0xec, 0xda)
+        } else if hovered {
+            theme::TEXT
+        } else {
+            Color32::from_rgb(0x73, 0x7d, 0x73)
+        };
+        let font = FontId::monospace(10.5);
+        let g = p.layout_no_wrap(label.clone(), font.clone(), fg);
+        p.galley(seg_rect.center() - vec2(g.size().x / 2.0, g.size().y / 2.0), g, fg);
     }
-    // 点亮时整颗都涨一点：二极管亮起来是「整颗发光」，不只是换个颜色
-    p.circle_filled(c, 2.6 + 1.3 * blink, lamp);
-    // 文字右对齐到控件右边
-    let fg = if selected || resp.hovered() {
-        color
-    } else {
-        color.gamma_multiply(0.55)
-    };
-    let g = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
-    p.galley(pos2(rect.right() - tw, cy - g.size().y / 2.0), g, fg);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp.on_hover_text("按这个方向排序").clicked()
+    if resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            return Some(if pos.x < rect.center().x {
+                ConnTab::Tcp
+            } else {
+                ConnTab::Udp
+            });
+        }
+    }
+    None
+}
+
+/// 终端头部的方向灯按钮：一盏小灯 + 「↑ 上行 / ↓ 下行」。点亮方向是满色、熄灭是灰；
+/// 灯闪不闪看这个方向最近有没有数据。
+fn term_dir_button(ui: &mut Ui, dir: Dir, on: bool, color: Color32, blink: f32, w: f32) -> bool {
+    let h = 24.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    let p = ui.painter();
+
+    let (fg, bg, border) = if on {
+        match dir {
+            Dir::Up => (
+                TERM_UP,
+                TERM_UP.gamma_multiply(0.12),
+                TERM_UP.gamma_multiply(0.48),
+            ),
+            Dir::Down => (
+                TERM_DOWN,
+                TERM_DOWN.gamma_multiply(0.10),
+                TERM_DOWN.gamma_multiply(0.42),
+            ),
+        }
+    } else {
+        (
+            Color32::from_rgb(0x73, 0x7d, 0x73),
+            Color32::from_rgb(0x15, 0x1a, 0x15),
+            Color32::from_rgb(0x25, 0x2c, 0x25),
+        )
+    };
+    p.rect(
+        rect,
+        CornerRadius::same(4),
+        bg,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+
+    let label = match dir {
+        Dir::Up => "↑ 上行",
+        Dir::Down => "↓ 下行",
+    };
+    let font = FontId::monospace(10.5);
+    let g = p.layout_no_wrap(label.to_owned(), font.clone(), fg);
+    let led_r = 2.5;
+    // 灯 + 4px 缝 + 文字整体居中。
+    let content_w = led_r * 2.0 + 4.0 + g.size().x;
+    let lc = pos2(rect.center().x - content_w / 2.0 + led_r, rect.center().y);
+    // 方向开着才有灯；有没有数据决定它此刻多亮。
+    let lamp = if on { lamp_color(color, blink) } else { LAMP_OFF };
+    if blink > 0.02 {
+        p.circle_filled(lc, led_r + 2.6 * blink, color.gamma_multiply(0.14 * blink));
+        p.circle_filled(lc, led_r + 1.6 * blink, color.gamma_multiply(0.28 * blink));
+    }
+    p.circle_filled(lc, led_r + 1.0 * blink, lamp);
+    p.galley(
+        pos2(lc.x + led_r + 4.0, rect.center().y - g.size().y / 2.0),
+        g,
+        fg,
+    );
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(match dir {
+        Dir::Up => "切换显示上行",
+        Dir::Down => "切换显示下行",
+    })
+    .clicked()
 }
 
 /// 表格此刻实际显示的行：先过筛子，再按当前排序方式排。
@@ -3777,27 +4219,27 @@ fn sensor_history_card(ui: &mut Ui, snap: &Snapshot, now: u64) {
         });
 }
 
+/// 详情卡里的小开关（Demo 的 .mini-switch）：26×14，绿轨 + 白钮。
 #[allow(dead_code)]
 fn toggle_switch(ui: &mut Ui, on: &mut bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(38.0, 20.0), Sense::click());
-    let resp = resp.on_hover_text("开启/关闭事件追溯取证");
+    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 14.0), Sense::click());
     let t = ui.ctx().animate_bool(resp.id, *on);
     let track = if *on {
-        theme::OK
+        Color32::from_rgb(0x6d, 0xa3, 0x7a)
     } else {
-        Color32::from_rgb(0x5a, 0x5a, 0x5a)
+        Color32::from_rgb(0x4c, 0x53, 0x4c)
     };
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(10), track);
-    let knob_r = 7.0;
-    let x = rect.left() + knob_r + 3.0 + t * (rect.width() - 2.0 * knob_r - 6.0);
+    p.rect_filled(rect, CornerRadius::same(7), track);
+    let knob_r = 5.0;
+    let x = rect.left() + 7.0 + t * 12.0;
     p.circle_filled(
         pos2(x, rect.center().y),
         knob_r,
-        Color32::from_rgb(0xf4, 0xf4, 0xf4),
+        Color32::from_rgb(0xee, 0xf2, 0xee),
     );
     resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *on, "事件追溯")
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *on, "开关")
     });
     if resp.clicked() {
         *on = !*on;
@@ -3859,20 +4301,158 @@ fn fmt_duration(secs: u64) -> String {
     }
 }
 
-fn choice_chip(ui: &mut Ui, label: &str, selected: bool) -> bool {
-    let (fg, fill) = if selected {
-        (theme::TEXT, theme::ROW_SEL)
+/// 标题栏导航页签（Demo 的 .navtab）：28px 高，active 灰绿底 + 边框，可选红底计数胶囊。
+fn navtab(ui: &mut Ui, label: &str, active: bool, badge: Option<&str>) -> bool {
+    let font = FontId::proportional(12.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), theme::TEXT);
+    let badge_w = 18.0_f32;
+    let pad = 14.0;
+    let inner_gap = 6.0;
+    let w = galley.size().x + if badge.is_some() { inner_gap + badge_w } else { 0.0 } + 2.0 * pad;
+    let h = 28.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    let p = ui.painter();
+    if active {
+        p.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(0x48, 0x4e, 0x48));
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0, Color32::from_rgb(0x5b, 0x62, 0x5b)),
+            StrokeKind::Inside,
+        );
+    } else if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(0x41, 0x46, 0x41));
+    }
+    let fg = if active || resp.hovered() { theme::TEXT } else { theme::DIM };
+    p.galley(
+        pos2(rect.left() + pad, rect.center().y - galley.size().y / 2.0),
+        galley,
+        fg,
+    );
+    if let Some(b) = badge {
+        let bx = rect.right() - pad - badge_w;
+        let badge_rect = Rect::from_min_size(pos2(bx, rect.center().y - 8.0), vec2(badge_w, 16.0));
+        p.rect_filled(badge_rect, CornerRadius::same(8), theme::DANGER);
+        p.text(
+            badge_rect.center(),
+            Align2::CENTER_CENTER,
+            b,
+            FontId::monospace(11.0),
+            Color32::from_rgb(0x1e, 0x11, 0x11),
+        );
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label)
+    });
+    resp.clicked()
+}
+
+/// 标题栏的「哨兵模式」按钮（Demo 的 .sentinel-btn）：方块+圆点图标 + 文字。
+fn sentinel_button(ui: &mut Ui) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(88.0, 28.0), Sense::click());
+    let p = ui.painter();
+    let hovered = resp.hovered();
+    let (bg, border, fg) = if hovered {
+        (
+            Color32::from_rgb(0x37, 0x47, 0x37),
+            Color32::from_rgb(0x7f, 0xa8, 0x8c),
+            Color32::from_rgb(0xdd, 0xff, 0xe2),
+        )
     } else {
-        (theme::FAINT, theme::FIELD)
+        (
+            Color32::from_rgb(0x2f, 0x3b, 0x2f),
+            Color32::from_rgb(0x52, 0x64, 0x52),
+            Color32::from_rgb(0xb9, 0xdf, 0xbf),
+        )
+    };
+    p.rect_filled(rect, CornerRadius::same(4), bg);
+    p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0, border), StrokeKind::Inside);
+    // 图标：圆角方块外框 + 中心实心圆（Demo 的 SVG）
+    let c = pos2(rect.left() + 11.0, rect.center().y);
+    p.rect_stroke(
+        Rect::from_center_size(c, vec2(12.0, 12.0)),
+        CornerRadius::same(2),
+        Stroke::new(1.2, fg),
+        StrokeKind::Inside,
+    );
+    p.circle_filled(c, 2.5, fg);
+    p.text(
+        pos2(rect.left() + 20.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        "哨兵模式",
+        FontId::proportional(11.5),
+        fg,
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text("进入哨兵模式（不占任务栏，托盘保留入口）")
+        .clicked()
+}
+
+/// 工具栏的账户筛选分段控件（Demo 的 .seg）：暗底容器里几个等宽按钮，返回被点下标。
+fn seg_group(ui: &mut Ui, options: &[(&str, bool)]) -> Option<usize> {
+    let mut clicked = None;
+    Frame::NONE
+        .fill(Color32::from_rgb(0x2b, 0x2e, 0x2b))
+        .stroke(Stroke::new(1.0, theme::SEP))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (i, (label, active)) in options.iter().enumerate() {
+                    let (fg, fill) = if *active {
+                        (theme::TEXT, Color32::from_rgb(0x4d, 0x53, 0x4d))
+                    } else {
+                        (theme::DIM, Color32::TRANSPARENT)
+                    };
+                    let resp = ui.add(
+                        Button::new(RichText::new(*label).size(12.0).color(fg))
+                            .fill(fill)
+                            .corner_radius(CornerRadius::same(3))
+                            .min_size(vec2(0.0, 24.0)),
+                    );
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel,
+                            true,
+                            *active,
+                            *label,
+                        )
+                    });
+                    if resp.clicked() {
+                        clicked = Some(i);
+                    }
+                }
+            });
+        });
+    clicked
+}
+
+/// 详情卡里的上行限速档位（Demo 的 .limit-chip）。
+fn limit_chip(ui: &mut Ui, label: &str, active: bool) -> bool {
+    let (fg, fill, border) = if active {
+        (
+            Color32::from_rgb(0xd9, 0xec, 0xdc),
+            Color32::from_rgb(0x8f, 0xc9, 0x9b).gamma_multiply(0.16),
+            Color32::from_rgb(0x7f, 0xa8, 0x8c),
+        )
+    } else {
+        (theme::FAINT, Color32::from_rgb(0x23, 0x27, 0x23), theme::SEP)
     };
     let resp = ui.add(
-        Button::new(RichText::new(label).size(10.5).color(fg))
+        Button::new(RichText::new(label).monospace().size(10.5).color(fg))
             .fill(fill)
-            .min_size(vec2(46.0, 20.0)),
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(CornerRadius::same(4))
+            .min_size(vec2(0.0, 23.0)),
     );
-    resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)
-    });
     resp.clicked()
 }
 
@@ -3880,16 +4460,19 @@ fn filter_chip(ui: &mut Ui, label: &str, on: &mut bool) {
     filter_chip_hint(ui, label, on, None);
 }
 
+/// 工具栏的筛选 chip（Demo 的 .chip）：26px 高、灰底 + 细边，active 提亮 + 蓝边。
 fn filter_chip_hint(ui: &mut Ui, label: &str, on: &mut bool, hint: Option<&str>) {
-    let (fg, fill) = if *on {
-        (theme::TEXT, theme::ROW_SEL)
+    let (fg, fill, border) = if *on {
+        (theme::TEXT, Color32::from_rgb(0x4d, 0x53, 0x4d), theme::ACCENT)
     } else {
-        (theme::FAINT, theme::FIELD)
+        (theme::DIM, theme::FIELD, theme::SEP)
     };
     let resp = ui.add(
-        Button::new(RichText::new(label).size(10.5).color(fg))
+        Button::new(RichText::new(label).size(12.0).color(fg))
             .fill(fill)
-            .min_size(vec2(50.0, 20.0)),
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(CornerRadius::same(4))
+            .min_size(vec2(0.0, 26.0)),
     );
     // 筛选按钮也要让读屏知道「已选中」，不能只靠底色。
     resp.widget_info(|| {
@@ -3935,38 +4518,58 @@ fn next_tab(t: ConnTab) -> ConnTab {
     }
 }
 
-/// 一条连接的三段内容：本地端口、对端、状态。
-/// 定长截断在这里做，绘制只管摆位置——保证竖列不会因为某条 IPv6 而歪。
-fn conn_parts(c: &Conn) -> (String, String, String) {
+/// 一条连接的四个字段：本地端口、对端（域名或 IP）、远端端口、状态中文标签。
+/// 截断交给绘制层按像素做（对端列是弹性宽度），这里只负责把字段拆开。
+fn conn_parts(c: &Conn) -> (String, String, String, String) {
     let port = if c.local_port == 0 {
         "*".to_string()
     } else {
         c.local_port.to_string()
     };
-    // 对端收窄到 16 字符：腾出的宽度给行尾那一列速率，
-    // 否则终端里只有端口和状态，切换方向时用户看不出任何区别。
-    // 域名拿到了就显示域名：对人和 agent 来说，IP:443 都不是「在跟谁说话」。
-    // 本地端口在最左边那一列已经有了，这里只放名字。
-    let peer = if c.domain.is_empty() {
-        peer_text(&c.peer, 16)
-    } else {
-        peer_text(&c.domain, 16)
-    };
-    // 状态压到 3 字符（EST/CLO/SYN/LIS/UNC）：腾出的宽度给两个方向的速率，
-    // 一列一列切的话，空闲连接两个方向都是 0，切换等于没变化。
-    let state: String = short_state(&c.state).chars().take(3).collect();
-    (port, peer, state)
+    let (ip, rport) = split_peer(&c.peer);
+    // 域名拿到了就显示域名：对人和 agent 来说，IP 都不是「在跟谁说话」。
+    let peer = if c.domain.is_empty() { ip } else { c.domain.clone() };
+    (port, peer, rport, state_label(&c.state).to_string())
 }
 
-/// 对端地址截到固定字符数，用 ASCII 的 `..` 收尾。
-/// 不能用 `…`：它在 CJK 字体里是全角，宽度翻倍，会把右边的状态列顶歪。
-fn peer_text(peer: &str, max: usize) -> String {
-    if peer.chars().count() <= max {
-        return peer.to_string();
+/// `1.2.3.4:443` → (`1.2.3.4`, `443`)；`[::1]:443` → (`::1`, `443`)；没冒号整段算地址。
+fn split_peer(peer: &str) -> (String, String) {
+    if let Some(rest) = peer.strip_prefix('[') {
+        if let Some(i) = rest.find("]:") {
+            return (rest[..i].to_string(), rest[i + 2..].to_string());
+        }
     }
-    let mut s: String = peer.chars().take(max - 2).collect();
-    s.push_str("..");
-    s
+    match peer.rfind(':') {
+        Some(i) => (peer[..i].to_string(), peer[i + 1..].to_string()),
+        None => (peer.to_string(), String::new()),
+    }
+}
+
+/// 连接状态 → 中文标签。终端里中文比 3 字符缩写（EST/CLO）好读，
+/// 状态列也放得下（最长的「关闭等待」四字）。
+fn state_label(state: &str) -> &str {
+    match state {
+        "LISTEN" => "监听",
+        "SYN-SENT" | "SYN-RECV" => "连接中",
+        "ESTAB" => "已连接",
+        "FIN-WAIT-1" | "FIN-WAIT-2" | "CLOSE-WAIT" => "关闭等待",
+        "TIME-WAIT" => "等待",
+        "CLOSING" | "LAST-ACK" => "关闭中",
+        "CLOSED" | "DELETE-TCB" => "已关闭",
+        "UNCONN" => "未连接",
+        other => other,
+    }
+}
+
+/// 按方向开关取出这条连接用于排序的键：合计 / 上行 / 下行。
+fn conn_metric(c: &Conn, dirs: ConnDirs) -> f64 {
+    if dirs.up && dirs.down {
+        c.up_bps + c.down_bps
+    } else if dirs.up {
+        c.up_bps
+    } else {
+        c.down_bps
+    }
 }
 
 /// 详情卡里的端口：多于 4 个就折叠，否则一串逗号会把整行撑爆。
@@ -3994,123 +4597,76 @@ fn compact_num(n: u64) -> String {
     }
 }
 
-/// 终端行尾的速率：短到只占 6 列。0 显示成 `-`，免得一串 0 晃眼。
-fn rate_short(bps: f64) -> String {
-    if bps < 1.0 {
-        return "-".to_string();
-    }
-    if bps < 1000.0 {
-        format!("{bps:.0}B")
-    } else if bps < 1_000_000.0 {
-        format!("{:.0}K", bps / 1000.0)
-    } else {
-        format!("{:.1}M", bps / 1_000_000.0)
-    }
-}
-
-/// 连接行的列布局（相对终端内容左缘）。绘制与测试共用同一组数：
-/// 改这里就等于改「哪一列在哪」，不会出现测试和实际各说各话。
 /// 连接行行高：再密一点在 2x 屏上就分不清行界。
 const CONN_ROW_H: f32 = 13.0;
 /// 窗口很矮时终端至少给 4 行，避免内容区塌没。
 const MIN_TERM_BODY_H: f32 = CONN_ROW_H * 4.0;
 
-const PEER_X: f32 = 48.0;
-const PEER_W: f32 = 96.0;
-const STATE_W: f32 = 26.0;
-const UP_X: f32 = 176.0;
-const DOWN_X: f32 = 214.0;
+// 连接行的列布局。本地端口列定宽，右三列（状态→远端端口→对端）锚定右缘，
+// 对端列吃剩余宽度。绘制与测试共用同一组数。
+/// 本地端口列宽：放得下 5 位端口 + 右对齐的箭头。
+const PA_W: f32 = 54.0;
+/// 远端端口列宽。
+const RPORT_W: f32 = 46.0;
+/// 状态列宽：放得下「关闭等待」四字。
+const STATE_W: f32 = 70.0;
+/// 列间距。
+const TERM_GAP: f32 = 4.0;
 
-/// 画一行连接：四段各自定位、各自上色，形成终端里那种分栏。
+/// 画一行连接：`端口 -> 对端 -> 远端端口  状态`。分栏对齐 Demo 的 term-row。
 ///
-/// 颜色跟着终端当前的方向走：按下行排时是 Matrix 绿，按上行排时是波形的蓝。
-/// 这样「看下载」和「看上传」两种视角不只是顺序不同，整块终端的色调也跟着变。
-fn conn_row(ui: &mut Ui, c: &Conn, sort: ConnSort) {
-    let (main, dim) = match sort {
-        ConnSort::Up => (theme::ACCENT, theme::ACCENT.gamma_multiply(0.55)),
-        ConnSort::Down => (MATRIX, MATRIX_DIM),
-    };
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 13.0), Sense::hover());
+/// 行色跟这条连接自己的方向走：上行多就是红、下行多就是绿、都没动就是灰。
+/// 一行行的颜色即读得出「谁在上传、谁在下载」，不再靠行尾的速率数字。
+fn conn_row(ui: &mut Ui, c: &Conn) {
+    let total = ui.available_width();
+    // 右三列锚定右缘：状态（70）→ 远端端口（46）→ 对端（弹性），最左是本地端口（54）。
+    let state_x = total - STATE_W;
+    let rport_x = state_x - TERM_GAP - RPORT_W;
+    let peer_x = PA_W + TERM_GAP;
+    let peer_w = (rport_x - TERM_GAP - peer_x).max(0.0);
+
+    let (rect, _) = ui.allocate_exact_size(vec2(total, CONN_ROW_H), Sense::hover());
     let p = ui.painter();
     let cy = rect.center().y;
     let x = rect.left();
-    let (port, peer, state) = conn_parts(c);
+
+    let (port, peer, rport, state) = conn_parts(c);
+    // 行色跟着这条连接自己的上下行走向：都没动就退回中性灰。
+    let main = if c.up_bps + c.down_bps < 1.0 {
+        theme::DIM
+    } else if c.up_bps > c.down_bps {
+        TERM_UP
+    } else {
+        TERM_DOWN
+    };
+
     let mono = FontId::monospace(10.5);
+    // 箭头两个 ASCII 字符的宽，对端截断时要给它让位。
+    let arrow_w = 2.0 * char_w('-', 10.5);
+    p.text(pos2(x, cy), Align2::LEFT_CENTER, port, mono.clone(), main);
     p.text(
-        pos2(x + 26.0, cy),
+        pos2(x + PA_W, cy),
         Align2::RIGHT_CENTER,
-        port,
-        mono.clone(),
-        main,
-    );
-    p.text(
-        pos2(x + 30.0, cy),
-        Align2::LEFT_CENTER,
         "->",
         mono.clone(),
-        dim,
+        theme::FAINT,
     );
-    // 对端列定宽 96px、状态列从 x+146 起。原来对端只按「16 个字符」收窄，
-    // 而 16 字符在 10.5px 等宽里是 104px —— 比列宽宽 2px，长地址会直接顶到状态上，
-    // 屏幕上就是 `218.11.15.33:443EST` 这种粘在一起的样子。改成按像素截断，两套口径合一。
     p.text(
-        pos2(x + 48.0, cy),
+        pos2(x + peer_x, cy),
         Align2::LEFT_CENTER,
-        fit_text(&peer, PEER_W, 10.5),
+        fit_text(&peer, (peer_w - arrow_w).max(0.0), 10.5),
         mono.clone(),
         main,
     );
-    // 状态列 26px（放得下 CLOSEW 的 4 字符），再长也只会收成 `..`，不会挤到速率列
     p.text(
-        pos2(x + PEER_X + PEER_W + 2.0, cy),
-        Align2::LEFT_CENTER,
-        fit_text(&state, STATE_W, 10.5),
+        pos2(x + rport_x - TERM_GAP, cy),
+        Align2::RIGHT_CENTER,
+        "->",
         mono.clone(),
-        dim,
+        theme::FAINT,
     );
-
-    // 两个方向的速率同时显示，当前排序方向的那一列用亮色，另一列压暗。
-    // 这样每行信息是完整的，切换时也能明显看出「现在在看哪一边」。
-    let up_col = if sort == ConnSort::Up {
-        theme::ACCENT
-    } else {
-        theme::ACCENT.gamma_multiply(0.4)
-    };
-    let down_col = if sort == ConnSort::Down {
-        MATRIX
-    } else {
-        MATRIX.gamma_multiply(0.4)
-    };
-    p.text(
-        pos2(x + UP_X, cy),
-        Align2::LEFT_CENTER,
-        format!("↑{}", rate_short(c.up_bps)),
-        mono.clone(),
-        up_col,
-    );
-    p.text(
-        pos2(x + DOWN_X, cy),
-        Align2::LEFT_CENTER,
-        format!("↓{}", rate_short(c.down_bps)),
-        mono,
-        down_col,
-    );
-}
-
-/// 分组头补到固定宽度，右端对齐——否则 tcp 组和 udp 组的横线收在两种位置。
-/// 全名装不下 6 列，用终端里通行的缩写（CLOSE-WAIT → CLOSEW）。
-fn short_state(s: &str) -> &str {
-    match s {
-        "TIME-WAIT" => "TIMEW",
-        "CLOSE-WAIT" => "CLOSEW",
-        "FIN-WAIT-1" => "FINW1",
-        "FIN-WAIT-2" => "FINW2",
-        "LAST-ACK" => "LASTAK",
-        "SYN-SENT" => "SYNSNT",
-        "SYN-RECV" => "SYNREC",
-        "CLOSING" => "CLOSIN",
-        other => other,
-    }
+    p.text(pos2(x + rport_x, cy), Align2::LEFT_CENTER, rport, mono.clone(), main);
+    p.text(pos2(x + state_x, cy), Align2::LEFT_CENTER, state, mono, MATRIX_DIM);
 }
 
 fn kv_sep(ui: &mut Ui) {
@@ -4122,13 +4678,19 @@ fn kv_sep(ui: &mut Ui) {
 
 fn kv(ui: &mut Ui, key: &str, value: &str) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(key).size(11.0).color(theme::FAINT));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // 长路径必须截断，否则会从右侧一路顶到左边的标签上；
-            // 完整值放悬停提示里。
-            ui.add(egui::Label::new(RichText::new(value).size(11.0).color(theme::DIM)).truncate())
-                .on_hover_text(value);
-        });
+        ui.spacing_mut().item_spacing.x = 10.0;
+        // 标签列固定 78px、值左对齐（Demo 的 .kv grid：78px 1fr）
+        let (lrect, _) = ui.allocate_exact_size(vec2(78.0, 16.0), Sense::hover());
+        ui.painter().text(
+            lrect.left_center(),
+            Align2::LEFT_CENTER,
+            key,
+            FontId::proportional(11.0),
+            theme::FAINT,
+        );
+        // 长路径必须截断，完整值放悬停提示里。
+        ui.add(egui::Label::new(RichText::new(value).size(11.0).color(theme::DIM)).truncate())
+            .on_hover_text(value);
     });
 }
 
@@ -4224,6 +4786,22 @@ mod tests {
         assert!(decode_icon(b"not a png").is_none());
     }
 
+    /// 真实图标提取（Windows）：系统自带的 explorer.exe 一定有图标，
+    /// 提取出来的图不能是空的、也不能全透明。
+    #[cfg(windows)]
+    #[test]
+    fn extract_exe_icon_returns_pixels_for_real_exe() {
+        let img = extract_exe_icon("C:\\Windows\\explorer.exe")
+            .expect("explorer.exe 应该能提取出图标");
+        let [w, h] = img.size;
+        assert!(w > 0 && h > 0, "图标尺寸异常 {w}x{h}");
+        let opaque = img.pixels.iter().any(|p| p.a() > 0);
+        assert!(opaque, "图标全透明，遮罩合并可能错了");
+
+        // 不存在的路径返回 None，且不 panic
+        assert!(extract_exe_icon("C:\\does\\not\\exist\\no-such.exe").is_none());
+    }
+
     #[test]
     fn clicking_a_row_selects_it() {
         let ctx = egui::Context::default();
@@ -4244,41 +4822,42 @@ mod tests {
         assert_eq!(s.selected.as_deref(), Some("k2"), "点第二行应该选中 k2");
     }
 
-    /// 字段定长：对端最多 21 字符、状态最多 6 字符，否则竖列会歪。
     /// 连接行的列不许互相压盖：这是「详情卡错位」的直接判据。
+    /// 本地端口列定宽，右三列锚定右缘，对端列吃剩余宽度。
     #[test]
     #[allow(clippy::assertions_on_constants)]
     fn conn_row_columns_do_not_overlap() {
-        // 对端列结束 + 2px 间隙之后才是状态列，状态列结束之后才是速率列
-        assert!(
-            PEER_X + PEER_W + 2.0 + STATE_W <= UP_X,
-            "对端/状态/上行三列区间重叠：{} + {} + 2 + {} > {}",
-            PEER_X,
-            PEER_W,
-            STATE_W,
-            UP_X
-        );
-        assert!(UP_X < DOWN_X, "上行列必须在上行左边");
+        // 模拟终端最窄的情形：详情卡内容宽度只有 260px。
+        let total = 260.0_f32;
+        let state_x = total - STATE_W;
+        let rport_x = state_x - TERM_GAP - RPORT_W;
+        let peer_x = PA_W + TERM_GAP;
+        let peer_w = rport_x - TERM_GAP - peer_x;
+        // 对端列仍有正宽度可用
+        assert!(peer_w > 40.0, "对端列太窄 {peer_w}");
 
-        // 再长的对端，截断之后也必须落在列宽内（含 IPv6 与域名两种极端）
+        // 再长的对端（含 IPv6 与域名两种极端），截断后也必须落进对端列宽
+        let arrow_w = 2.0 * char_w('-', 10.5);
         for peer in [
-            "218.11.15.33:443",
-            "2409:8c00:8401:abcd:ffff::1:443",
+            "218.11.15.33",
+            "2409:8c00:8401:abcd:ffff::1",
             "slardar-bd.feishu.cn.queniukw.com",
         ] {
-            let out = fit_text(peer, PEER_W, 10.5);
+            let out = fit_text(peer, peer_w - arrow_w, 10.5);
             let w: f32 = out.chars().map(|c| char_w(c, 10.5)).sum();
-            assert!(w <= PEER_W, "{peer} 截断成 {out} 后仍超宽 {w} > {PEER_W}");
+            assert!(w <= peer_w - arrow_w, "{peer} 截断成 {out} 后仍超宽 {w}");
         }
 
-        // 最长的状态（CLOSEW = 6 字符）也必须收进状态列
-        let out = fit_text("CLOSEW", STATE_W, 10.5);
-        let w: f32 = out.chars().map(|c| char_w(c, 10.5)).sum();
-        assert!(w <= STATE_W, "状态 {out} 超宽 {w} > {STATE_W}");
+        // 最长的状态（关闭等待 = 4 字）也必须收进状态列
+        let w: f32 = state_label("CLOSE-WAIT")
+            .chars()
+            .map(|c| char_w(c, 10.5))
+            .sum();
+        assert!(w <= STATE_W, "状态「关闭等待」超宽 {w} > {STATE_W}");
     }
 
     #[test]
-    fn conn_parts_are_fixed_width() {
+    fn conn_parts_split_fields() {
         let a = Conn {
             local_port: 80,
             peer: "1.2.3.4:443".into(),
@@ -4291,19 +4870,33 @@ mod tests {
             state: "CLOSE-WAIT".into(),
             ..Default::default()
         };
-        let (pa, peer_a, sa) = conn_parts(&a);
-        let (pb, peer_b, sb) = conn_parts(&b);
+        let (pa, peer_a, rpa, sa) = conn_parts(&a);
+        let (pb, peer_b, rpb, sb) = conn_parts(&b);
         assert_eq!(pa, "80");
         assert_eq!(pb, "45678");
-        assert!(peer_a.chars().count() <= 16 && peer_b.chars().count() <= 16);
-        assert_eq!(sa, "EST");
-        assert_eq!(sb, "CLO"); // 压到 3 列，给两个方向的速率腾位置
-        assert!(peer_a.is_ascii() && peer_b.is_ascii());
-        assert!(sa.is_ascii() && sb.is_ascii());
+        // 对端 IP 与远端端口拆开：IPv4 / IPv6 都按最后一个冒号切
+        assert_eq!(peer_a, "1.2.3.4");
+        assert_eq!(rpa, "443");
+        assert_eq!(peer_b, "2408:8207:1234:5678:abcd:ef01:2345:6789");
+        assert_eq!(rpb, "443");
+        // 状态转中文标签
+        assert_eq!(sa, "已连接");
+        assert_eq!(sb, "关闭等待");
     }
 
-    /// 有域名就对端列显示域名，没有才显示 IP；两者都受 16 列限制。
-    /// 这一条是「IP:443 对人和 agent 都没意义」的落地检查。
+    #[test]
+    fn split_peer_handles_ipv4_ipv6_and_brackets() {
+        assert_eq!(split_peer("1.2.3.4:443"), ("1.2.3.4".into(), "443".into()));
+        assert_eq!(split_peer("[::1]:443"), ("::1".into(), "443".into()));
+        assert_eq!(
+            split_peer("2409:8c00::1:443"),
+            ("2409:8c00::1".into(), "443".into())
+        );
+        assert_eq!(split_peer("0.0.0.0:*"), ("0.0.0.0".into(), "*".into()));
+        assert_eq!(split_peer("no-port"), ("no-port".into(), "".into()));
+    }
+
+    /// 有域名就对端列显示域名，没有才显示 IP；远端端口始终从 peer 拆出来。
     #[test]
     fn conn_row_prefers_domain_over_ip() {
         let mut c = Conn {
@@ -4314,21 +4907,16 @@ mod tests {
             domain: "api.github.com".into(),
             ..Default::default()
         };
-        let (port, peer, state) = conn_parts(&c);
+        let (port, peer, rport, state) = conn_parts(&c);
         assert_eq!(port, "51000");
         assert_eq!(peer, "api.github.com", "有域名就不该再显示 IP");
-        assert_eq!(state, "EST");
+        assert_eq!(rport, "443", "远端端口照常从 peer 拆出");
+        assert_eq!(state, "已连接");
 
-        // 域名很长时按同一套 ASCII 规则截断
-        c.domain = "a-very-long-subdomain.some-cdn-provider.example.com".into();
-        let (_, peer, _) = conn_parts(&c);
-        assert!(peer.chars().count() <= 16, "{peer}");
-        assert!(peer.ends_with("..") && peer.is_ascii(), "{peer}");
-
-        // 没有域名就退回 IP:端口（18 字符 → 截到 16 并加 ..）
+        // 没有域名就退回 IP
         c.domain.clear();
-        let (_, peer, _) = conn_parts(&c);
-        assert_eq!(peer, "20.205.243.168..");
+        let (_, peer, _, _) = conn_parts(&c);
+        assert_eq!(peer, "20.205.243.168");
     }
 
     /// 回归：QA 旋钮不能长期劫持选中项。
@@ -4548,18 +5136,6 @@ mod tests {
         assert_eq!(ports_detail(&[1, 2, 3, 4, 5]), "1, 2, 3, 4 等 5 个");
     }
 
-    /// 行尾速率：短格式不超 6 列，0 显示成 `-`。
-    #[test]
-    fn rate_short_format() {
-        assert_eq!(rate_short(0.0), "-");
-        assert_eq!(rate_short(512.0), "512B");
-        assert_eq!(rate_short(1_500.0), "2K");
-        assert_eq!(rate_short(1_500_000.0), "1.5M");
-        for v in [999.0, 999_999.0, 999_900_000.0] {
-            assert!(rate_short(v).chars().count() <= 6, "{} 太长", rate_short(v));
-        }
-    }
-
     /// 点表头切换排序：名字升序 / 带宽降序，两种排法结果必须不同。
     #[test]
     fn sorting_by_name_and_rate_differ() {
@@ -4595,7 +5171,7 @@ mod tests {
     /// （实际画出来 240px），直接压到「厂商」列上。
     #[test]
     fn text_fits_the_column_for_cjk_and_ascii() {
-        let w = C_NAME - 14.0; // 应用名列可用宽 154px
+        let w = 154.0; // 应用名列可用宽（固定的测试口径）
         let size = 12.0;
         let width = |s: &str| s.chars().map(|c| char_w(c, size)).sum::<f32>();
 
@@ -4757,9 +5333,9 @@ mod tests {
         assert!(!matches_filter(&a, "", false, OwnerFilter::App));
     }
 
-    /// 排序方向：点 ↑ 按上行排、点 ↓ 按下行排，两条连接的结果必须不一样。
+    /// 方向开关决定排序：两盏都亮按合计、只亮上行按上行、只亮下行按下行。
     #[test]
-    fn conn_sort_direction_changes_order() {
+    fn conn_dirs_change_sort_order() {
         let mk = |port: u16, up: f64, down: f64| Conn {
             proto: "tcp".into(),
             local_port: port,
@@ -4769,19 +5345,41 @@ mod tests {
             down_bps: down,
             ..Default::default()
         };
-        // a 上传猛、下载少；b 反过来
+        // a 上传猛、下载少；b 反过来；c 两个都平平
         let a = mk(1000, 900.0, 10.0);
         let b = mk(2000, 10.0, 900.0);
+        let c = mk(3000, 400.0, 400.0);
 
-        let mut v = [a.clone(), b.clone()];
-        v.sort_by(|x, y| y.up_bps.total_cmp(&x.up_bps));
-        assert_eq!(v[0].local_port, 1000, "按上行排时上传猛的在前");
+        // 只亮上行：a 在前
+        let up_only = ConnDirs { up: true, down: false };
+        let mut v = [a.clone(), b.clone(), c.clone()];
+        v.sort_by(|x, y| conn_metric(y, up_only).total_cmp(&conn_metric(x, up_only)));
+        assert_eq!(v[0].local_port, 1000, "只看上行时上传猛的在前");
 
-        let mut v2 = [a, b];
-        v2.sort_by(|x, y| y.down_bps.total_cmp(&x.down_bps));
-        assert_eq!(v2[0].local_port, 2000, "按下行排时下载猛的在前");
+        // 只亮下行：b 在前
+        let down_only = ConnDirs { up: false, down: true };
+        let mut v = [a, b, c];
+        v.sort_by(|x, y| conn_metric(y, down_only).total_cmp(&conn_metric(x, down_only)));
+        assert_eq!(v[0].local_port, 2000, "只看下行时下载猛的在前");
 
-        assert_eq!(ConnSort::default(), ConnSort::Down, "默认按下行排");
+        // 默认两盏都亮
+        assert!(ConnDirs::default().up && ConnDirs::default().down, "默认上行下行都亮");
+    }
+
+    /// 至少保留一个方向：把最后一边也关掉要被拒绝。
+    #[test]
+    fn conn_dirs_keep_at_least_one() {
+        let both = ConnDirs::default();
+        assert_eq!(
+            both.toggle(Dir::Up),
+            Some(ConnDirs { up: false, down: true })
+        );
+        assert_eq!(
+            both.toggle(Dir::Down),
+            Some(ConnDirs { up: true, down: false })
+        );
+        let up_only = ConnDirs { up: true, down: false };
+        assert_eq!(up_only.toggle(Dir::Up), None, "最后一边不能关");
     }
 
     /// 连接区默认看 tcp；合并成一个按钮之后，点一下换一边。
@@ -4881,10 +5479,11 @@ mod tests {
             state: "UNCONN".into(),
             ..Default::default()
         };
-        let (port, peer, state) = conn_parts(&c);
+        let (port, peer, rport, state) = conn_parts(&c);
         assert_eq!(port, "5353");
-        assert_eq!(peer, "0.0.0.0:*");
-        assert_eq!(state, "UNC");
+        assert_eq!(peer, "0.0.0.0");
+        assert_eq!(rport, "*");
+        assert_eq!(state, "未连接");
     }
 
     /// 回车与点按钮走同一条路：选中项按回车也要给同样的反馈。

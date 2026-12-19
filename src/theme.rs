@@ -23,6 +23,8 @@ pub const DIM: Color32 = Color32::from_rgb(0xad, 0xb5, 0xad);
 pub const FAINT: Color32 = Color32::from_rgb(0x85, 0x8d, 0x85);
 pub const ACCENT: Color32 = Color32::from_rgb(0x91, 0xb6, 0xe2);
 pub const OK: Color32 = Color32::from_rgb(0x8f, 0xc9, 0x9b);
+/// Demo 的 `--green`：状态栏提示、选中行左缘内阴影、状态圆点用。
+pub const GREEN: Color32 = Color32::from_rgb(0x9b, 0xc9, 0xa9);
 pub const WARN: Color32 = Color32::from_rgb(0xe0, 0xa9, 0x4a);
 pub const DANGER: Color32 = Color32::from_rgb(0xe4, 0x8b, 0x8b);
 
