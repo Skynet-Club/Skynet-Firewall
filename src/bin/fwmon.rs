@@ -18,8 +18,8 @@ fn main() -> eframe::Result {
     }
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1180.0, 720.0])
-        .with_min_inner_size([980.0, 520.0])
+        .with_inner_size([1280.0, 860.0])
+        .with_min_inner_size([1024.0, 640.0])
         .with_title(fwcore::APP_TITLE)
         // 自己画标题栏：只有这样才能把外链图标放进标题那一行。
         // 代价是拖动、最小化/最大化/关闭都得自己实现（见 app::title_bar）。

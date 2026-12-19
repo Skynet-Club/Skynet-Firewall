@@ -8,23 +8,23 @@ use egui::{
     TextStyle, Visuals,
 };
 
-pub const BG: Color32 = Color32::from_rgb(0x28, 0x28, 0x28);
-pub const CHROME: Color32 = Color32::from_rgb(0x3a, 0x3a, 0x3a);
-pub const DOCK: Color32 = Color32::from_rgb(0x42, 0x42, 0x42);
-pub const ROW: Color32 = Color32::from_rgb(0x31, 0x31, 0x31);
-pub const ROW_ALT: Color32 = Color32::from_rgb(0x36, 0x36, 0x36);
-pub const ROW_HOVER: Color32 = Color32::from_rgb(0x3f, 0x3f, 0x3f);
-pub const ROW_SEL: Color32 = Color32::from_rgb(0x4d, 0x4d, 0x4d);
-pub const FIELD: Color32 = Color32::from_rgb(0x45, 0x45, 0x45);
-pub const FIELD_BORDER: Color32 = Color32::from_rgb(0x68, 0x68, 0x68);
-pub const SEP: Color32 = Color32::from_rgb(0x3e, 0x3e, 0x3e);
-pub const TEXT: Color32 = Color32::from_rgb(0xee, 0xee, 0xee);
-pub const DIM: Color32 = Color32::from_rgb(0xd4, 0xd4, 0xd4);
-pub const FAINT: Color32 = Color32::from_rgb(0xa0, 0xa0, 0xa0);
-pub const ACCENT: Color32 = Color32::from_rgb(0x7f, 0xa8, 0xd9);
-pub const OK: Color32 = Color32::from_rgb(0x9e, 0xc9, 0xa7);
-pub const WARN: Color32 = Color32::from_rgb(0xd9, 0xa4, 0x41);
-pub const DANGER: Color32 = Color32::from_rgb(0xd9, 0x7c, 0x7c);
+pub const BG: Color32 = Color32::from_rgb(0x1f, 0x21, 0x1f);
+pub const CHROME: Color32 = Color32::from_rgb(0x38, 0x3c, 0x38);
+pub const DOCK: Color32 = Color32::from_rgb(0x34, 0x38, 0x34);
+pub const ROW: Color32 = Color32::from_rgb(0x2d, 0x30, 0x2d);
+pub const ROW_ALT: Color32 = Color32::from_rgb(0x27, 0x2a, 0x27);
+pub const ROW_HOVER: Color32 = Color32::from_rgb(0x30, 0x35, 0x30);
+pub const ROW_SEL: Color32 = Color32::from_rgb(0x3a, 0x43, 0x3a);
+pub const FIELD: Color32 = Color32::from_rgb(0x41, 0x46, 0x41);
+pub const FIELD_BORDER: Color32 = Color32::from_rgb(0x5b, 0x62, 0x5b);
+pub const SEP: Color32 = Color32::from_rgb(0x46, 0x4b, 0x46);
+pub const TEXT: Color32 = Color32::from_rgb(0xee, 0xf2, 0xee);
+pub const DIM: Color32 = Color32::from_rgb(0xad, 0xb5, 0xad);
+pub const FAINT: Color32 = Color32::from_rgb(0x85, 0x8d, 0x85);
+pub const ACCENT: Color32 = Color32::from_rgb(0x91, 0xb6, 0xe2);
+pub const OK: Color32 = Color32::from_rgb(0x8f, 0xc9, 0x9b);
+pub const WARN: Color32 = Color32::from_rgb(0xe0, 0xa9, 0x4a);
+pub const DANGER: Color32 = Color32::from_rgb(0xe4, 0x8b, 0x8b);
 
 /// 系统里可能存在的 CJK 字体，按优先级。自带字体文件是后面的事（跨平台打包时再内嵌）。
 const CJK_CANDIDATES: &[&str] = &[
@@ -43,7 +43,9 @@ pub fn install(ctx: &Context) {
     ctx.all_styles_mut(|style| {
         let mut v = Visuals::dark();
         v.panel_fill = BG;
-        v.window_fill = DOCK;
+        v.window_fill = Color32::from_rgb(0x34, 0x39, 0x34);
+        v.window_stroke = Stroke::new(1.0, FIELD_BORDER);
+        v.window_corner_radius = CornerRadius::same(6);
         v.extreme_bg_color = FIELD;
         v.faint_bg_color = ROW_ALT;
         v.override_text_color = Some(TEXT);

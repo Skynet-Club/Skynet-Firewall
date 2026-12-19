@@ -327,6 +327,7 @@ fn serve_client(pipe: HANDLE, backend: &mut WindowsBackend) {
             snap.evidence_label = privacy.evidence_label();
             snap.evidence_target = privacy.evidence_target();
             snap.evidence_session_dir = privacy.evidence_session_dir();
+        snap.privacy_rules = privacy.rules();
 
             let deltas = crate::ledger::flow_deltas(&mut prev_totals, &snap.apps);
             if prev_totals.len() > 64 {
@@ -539,6 +540,15 @@ fn handle_cmd(
                 true,
                 "已停止定向取证".to_string(),
             )
+        }
+        Cmd::PrivacySet { app, allow } => {
+            privacy.set_rule(&app, allow);
+            let detail = match allow {
+                Some(true) => "allow",
+                Some(false) => "deny",
+                None => "revoke",
+            };
+            ("privacy_set", app, detail.to_string(), true, "已更新上传授权规则".to_string())
         }
         Cmd::EvidenceDir { path } => {
             let actions = privacy.set_evidence_dir(path.clone(), now_unix(), last);

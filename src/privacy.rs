@@ -169,6 +169,36 @@ impl PrivacyGuard {
         actions
     }
 
+    pub fn rules(&self) -> Vec<crate::model::PrivacyRule> {
+        let mut out: Vec<crate::model::PrivacyRule> = self
+            .allow
+            .iter()
+            .map(|app| crate::model::PrivacyRule { app: app.clone(), allow: true })
+            .chain(
+                self.deny
+                    .iter()
+                    .map(|app| crate::model::PrivacyRule { app: app.clone(), allow: false }),
+            )
+            .collect();
+        out.sort_by(|a, b| a.app.cmp(&b.app));
+        out
+    }
+
+    pub fn set_rule(&mut self, app: &str, allow: Option<bool>) {
+        self.allow.remove(app);
+        self.deny.remove(app);
+        match allow {
+            Some(true) => {
+                self.allow.insert(app.to_string());
+            }
+            Some(false) => {
+                self.deny.insert(app.to_string());
+            }
+            None => {}
+        }
+        self.save_rules();
+    }
+
     fn save_rules(&self) {
         if let Some(dir) = self.rules_path.parent() {
             let _ = std::fs::create_dir_all(dir);

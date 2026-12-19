@@ -14,8 +14,8 @@
 use egui::{pos2, vec2, Align2, FontId, Painter, Rect, Stroke, Ui};
 
 /// 火柴盒尺寸（逻辑像素）。窗口缩到的大小时刻用它。
-pub const W: f32 = 208.0;
-pub const H: f32 = 88.0;
+pub const W: f32 = 272.0;
+pub const H: f32 = 132.0;
 
 /// 右上角两个图标的尺寸与间距：图钉贴最右缘，展开在它左边。
 const ICON: f32 = 18.0;
@@ -69,8 +69,8 @@ pub struct MiniData {
 
 /// 第一行两列的固定偏移（相对内容区左边缘）。绘制与测试共用同一组数，
 /// 改这里就等于改「数字在哪」，不会出现测试和实际各说各话。
-pub const SEP_DX: f32 = 70.0;
-pub const DOWN_DX: f32 = SEP_DX + 8.0;
+pub const SEP_DX: f32 = 106.0;
+pub const DOWN_DX: f32 = SEP_DX + 12.0;
 /// 第一行数字与箭头的字号。比正文小一档才「精致」——原来 16px 在这个 88px 高的窗里像个标题。
 pub const NUM_SIZE: f32 = 13.5;
 const ARROW_SIZE: f32 = 10.5;
@@ -166,7 +166,18 @@ pub fn paint(ui: &mut Ui, rect: Rect, d: &MiniData, expand_hot: bool, pin_hot: b
     // 两组的起点**各自写死**，中间一条竖线分开。原来第二组的 x 是跟着第一组的宽度累加出来的，
     // 所以「200B」变成「1.8M」时整组会往右窜——两秒就跳一次，读不下去。
     // 数字本身是左对齐（跟着箭头长），最多 6 个字符（如 999.9K），不会越过竖线。
-    let y1 = rect.top() + 3.0;
+    p.text(
+        pos2(rect.left(), rect.top() + 2.0),
+        Align2::LEFT_TOP,
+        "● SENTINEL",
+        FontId::monospace(9.0),
+        mx::SECONDARY,
+    );
+    let t = ui.input(|i| i.time);
+    let up_lit = (t * 1.9).fract() < 0.62;
+    let down_lit = (t * 1.45 + 0.3).fract() < 0.62;
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+    let y1 = rect.top() + 18.0;
     let sep_x = rect.left() + SEP_DX;
     let down_x = rect.left() + DOWN_DX;
     for (x, label, value, color) in [
@@ -174,15 +185,18 @@ pub fn paint(ui: &mut Ui, rect: Rect, d: &MiniData, expand_hot: bool, pin_hot: b
         (down_x, "↓", d.down_bps, mx::DOWN),
     ] {
         // 箭头比数字小一档、往下压 1px，跟数字的视觉中线对齐（等宽字体的上下留白不一样）
+        let lit = if label == "↑" { up_lit } else { down_lit };
+        let c = if lit { color } else { color.gamma_multiply(0.22) };
+        p.circle_filled(pos2(x + 3.0, y1 + 8.0), if lit { 2.5 } else { 1.7 }, c);
         p.text(
-            pos2(x, y1 + 1.5),
+            pos2(x + 9.0, y1 + 1.5),
             Align2::LEFT_TOP,
             label,
             FontId::monospace(ARROW_SIZE),
             color,
         );
         p.text(
-            pos2(x + 11.0, y1),
+            pos2(x + 20.0, y1),
             Align2::LEFT_TOP,
             compact_bps(value),
             FontId::monospace(NUM_SIZE),
@@ -197,7 +211,7 @@ pub fn paint(ui: &mut Ui, rect: Rect, d: &MiniData, expand_hot: bool, pin_hot: b
     );
 
     // 第二行：最忙的应用 + 它的速率
-    let y2 = rect.top() + 22.0;
+    let y2 = rect.top() + 36.0;
     p.text(
         pos2(rect.left(), y2),
         Align2::LEFT_TOP,
@@ -237,7 +251,7 @@ pub fn paint(ui: &mut Ui, rect: Rect, d: &MiniData, expand_hot: bool, pin_hot: b
 
     // 拦截数放第二行右端：曲线现在横贯整个下半区，压在上面会看不清
     if d.blocked > 0 {
-        let text = format!("拦{}", d.blocked);
+        let text = format!("⊘{}", d.blocked);
         let w = text_width(&text, 9.5);
         let x = rect.right() - w;
         if x > rect.left() + 23.0 + 20.0 {
@@ -254,7 +268,7 @@ pub fn paint(ui: &mut Ui, rect: Rect, d: &MiniData, expand_hot: bool, pin_hot: b
     // 第三行：近 60 秒曲线 + 拦截数。
     // 「最忙」与波形之间用一条暗线分开——这条线原来画在窗顶上，位置不对：
     // 顶上那条是装饰，这里这条是分组，后者才有信息量。
-    let sep_y = rect.top() + 38.0;
+    let sep_y = rect.top() + 52.0;
     p.line_segment(
         [pos2(rect.left(), sep_y), pos2(rect.right(), sep_y)],
         Stroke::new(1.0, mx::BORDER),

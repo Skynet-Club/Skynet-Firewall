@@ -253,6 +253,15 @@ pub struct Snapshot {
     /// 当前取证会话保存目录（没有为空）
     #[serde(default)]
     pub evidence_session_dir: String,
+    /// 已记住的上传授权规则（来自 privacy_rules.json）
+    #[serde(default)]
+    pub privacy_rules: Vec<PrivacyRule>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PrivacyRule {
+    pub app: String,
+    pub allow: bool,
 }
 
 /// 界面 → helper 的命令。
@@ -277,6 +286,8 @@ pub enum Cmd {
     EvidenceStop,
     /// 设置取证保存根目录。
     EvidenceDir { path: String },
+    /// 设置/撤销已记住的上传授权规则：Some(true)=允许，Some(false)=拦截，None=撤销。
+    PrivacySet { app: String, allow: Option<bool> },
     /// 摘掉当前生效的防火墙规则（保留用户意图）。GUI 关闭时发。
     Release,
     /// 退出。

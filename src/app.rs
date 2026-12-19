@@ -28,7 +28,7 @@ const C_UP: f32 = 76.0;
 const C_DOWN: f32 = 76.0;
 const C_BW: f32 = 86.0;
 const PAD_L: f32 = 10.0;
-const ROW_H: f32 = 32.0;
+const ROW_H: f32 = 38.0;
 /// 详情卡上半区最大高度：分割线锚在这里，切换应用/页签时下面的 terminal 不上下窜。
 /// 310 能放下 System/svchost 这类长作用 + 风险提示；窗口矮时按下方保留区动态收缩。
 const DETAIL_TOP_MAX: f32 = 340.0;
@@ -54,10 +54,10 @@ const BLINK_MS: f32 = 380.0;
 
 // 连接终端的 Matrix 配色：黑底荧光绿。三档亮度区分「数据 / 端口 / 状态」，
 // 全用同一档会糊成一片，全是亮绿又刺眼。
-const MATRIX: Color32 = Color32::from_rgb(0x1a, 0xf0, 0x5a);
-const MATRIX_DIM: Color32 = Color32::from_rgb(0x0c, 0x9a, 0x3a);
-const MATRIX_BG: Color32 = Color32::from_rgb(0x07, 0x10, 0x0a);
-const MATRIX_TAB_ON: Color32 = Color32::from_rgb(0x10, 0x2e, 0x1b);
+const MATRIX: Color32 = Color32::from_rgb(0xd7, 0xe3, 0xd7);
+const MATRIX_DIM: Color32 = Color32::from_rgb(0x7f, 0x9f, 0x7f);
+const MATRIX_BG: Color32 = Color32::from_rgb(0x10, 0x15, 0x10);
+const MATRIX_TAB_ON: Color32 = Color32::from_rgb(0x28, 0x36, 0x1e);
 
 /// 列表的排序方式。Flow 是采集端给的顺序（按累计流量），也是默认。
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -74,6 +74,7 @@ enum ViewKind {
     #[default]
     Network,
     Sensors,
+    Privacy,
 }
 
 /// 按进程账户筛选。账户口径比厂商更客观：
@@ -143,8 +144,8 @@ pub struct Sentinel {
     snap: Snapshot,
     /// 当前主视图：网络页 / 传感器页
     view: ViewKind,
-    /// 上传授权弹窗里的“事件追溯”复选框状态
-    evidence_checked: bool,
+    /// 每应用的上行/长连接界面偏好（Demo 对齐：允许上传、上行限速、长连接开关）
+    priv_ui: HashMap<String, PrivUi>,
     last_prompt_id: Option<u64>,
     waves: HashMap<String, Wave>,
     selected: Option<String>,
@@ -238,6 +239,19 @@ enum CloseAction {
     Hide,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PrivUi {
+    upload_allowed: bool,
+    upload_limit: Option<u32>,
+    long_conn: bool,
+}
+
+impl Default for PrivUi {
+    fn default() -> Self {
+        Self { upload_allowed: true, upload_limit: None, long_conn: true }
+    }
+}
+
 #[derive(Default)]
 struct Wave {
     up: Vec<f64>,
@@ -309,7 +323,7 @@ impl Sentinel {
             helper,
             snap,
             view: start_view,
-            evidence_checked: false,
+            priv_ui: HashMap::new(),
             last_prompt_id: None,
             waves: HashMap::new(),
             selected: None,
@@ -369,7 +383,7 @@ impl Sentinel {
             helper: None,
             snap,
             view: ViewKind::Network,
-            evidence_checked: false,
+            priv_ui: HashMap::new(),
             last_prompt_id: None,
             waves: HashMap::new(),
             selected: None,
@@ -779,6 +793,11 @@ impl Sentinel {
         if self.view == ViewKind::Sensors {
             self.bottom_bar(ui);
             self.sensors_view(ui);
+        } else if self.view == ViewKind::Privacy {
+            self.bottom_bar(ui);
+            egui::CentralPanel::no_frame()
+                .frame(Frame::NONE.fill(theme::BG))
+                .show(ui, |ui| self.privacy_view(ui));
         } else {
             self.top_bar(ui);
             self.bottom_bar(ui);
@@ -1193,9 +1212,8 @@ impl Sentinel {
     /// 关掉了系统装饰才有这一条——只有自绘才能把外链图标放进标题行。
     fn title_bar(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        let mut stop_evidence = false;
         egui::Panel::top("titlebar")
-            .exact_size(34.0)
+            .exact_size(42.0)
             .frame(
                 Frame::NONE
                     .fill(theme::CHROME)
@@ -1252,33 +1270,13 @@ impl Sentinel {
                         self.view = ViewKind::Network;
                     }
                     ui.add_space(4.0);
-                    if choice_chip(ui, "传感器", self.view == ViewKind::Sensors) {
-                        self.view = ViewKind::Sensors;
-                    }
-                    if self.snap.evidence_active {
-                        ui.add_space(14.0);
-                        let label = if self.snap.evidence_label.is_empty() {
-                            "正在取证".to_string()
-                        } else {
-                            self.snap.evidence_label.clone()
-                        };
-                        ui.label(
-                            RichText::new(format!("● {label}"))
-                                .size(10.5)
-                                .color(theme::WARN),
-                        );
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new("停止取证").size(10.0).color(theme::TEXT),
-                                )
-                                .fill(theme::FIELD)
-                                .min_size(vec2(58.0, 20.0)),
-                            )
-                            .clicked()
-                        {
-                            stop_evidence = true;
-                        }
+                    let pr_label = if self.snap.consent.is_some() {
+                        "上传授权 ●".to_string()
+                    } else {
+                        "上传授权".to_string()
+                    };
+                    if choice_chip(ui, &pr_label, self.view == ViewKind::Privacy) {
+                        self.view = ViewKind::Privacy;
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1294,200 +1292,352 @@ impl Sentinel {
                         if win_button(ui, WinBtn::Min) {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
-                        // 最小化的左边：切到火柴盒模式（两种显示互斥）
-                        if win_button(ui, WinBtn::Mini) {
+                        // 最小化的左边：哨兵模式按钮（文字 + 图标，和 Demo 对齐）
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new("▣ 哨兵模式").size(11.0).color(theme::OK),
+                                )
+                                .fill(theme::ROW_ALT)
+                                .min_size(vec2(78.0, 26.0)),
+                            )
+                            .on_hover_text("进入哨兵模式（不占任务栏，托盘保留入口）")
+                            .clicked()
+                        {
                             self.enter_mini(&ctx);
                         }
                     });
                 });
             });
-        if stop_evidence {
-            self.send(Cmd::EvidenceStop);
-        }
     }
 
     fn consent_modal(&mut self, ctx: &egui::Context) {
         let Some(p) = self.snap.consent.clone() else {
             self.last_prompt_id = None;
-            self.evidence_checked = false;
             return;
         };
         if self.last_prompt_id != Some(p.id) {
             self.last_prompt_id = Some(p.id);
-            self.evidence_checked = p.tracing;
         }
+        let tex = self
+            .icon_tex
+            .get_or_insert_with(|| load_app_icon(ctx))
+            .clone();
         let mut cmd: Option<Cmd> = None;
         let screen = ctx.content_rect();
-        let modal_rect = Rect::from_center_size(screen.center(), vec2(620.0, 448.0));
+        let width = 540.0;
+        let modal_pos = pos2(
+            (screen.center().x - width / 2.0).max(8.0),
+            (screen.center().y - 175.0).max(8.0),
+        );
         egui::Area::new(egui::Id::new("consent_modal"))
             .order(egui::Order::Foreground)
-            .fixed_pos(modal_rect.min)
+            .fixed_pos(modal_pos)
             .show(ctx, |ui| {
-                ui.set_min_size(modal_rect.size());
-                ui.set_max_size(modal_rect.size());
                 Frame::NONE
-                    .fill(theme::DOCK)
-                    .stroke(Stroke::new(1.0, theme::WARN))
-                    .inner_margin(Margin::same(16))
+                    .fill(theme::ROW_ALT)
+                    .stroke(Stroke::new(1.0, theme::WARN.gamma_multiply(0.85)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(20))
                     .show(ui, |ui| {
-                        ui.set_width(588.0);
-                ui.label(
-                    RichText::new("是否允许该应用收集数据并上传？")
-                        .size(15.0)
-                        .color(theme::TEXT),
-                );
-                ui.add_space(8.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "所属应用：{}（发布者：{}）",
-                            if p.app_name.is_empty() { "未知应用" } else { &p.app_name },
-                            if p.publisher.is_empty() { "未知" } else { &p.publisher }
-                        ))
-                        .size(12.0)
-                        .color(theme::TEXT),
-                    )
-                    .wrap(),
-                );
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!(
-                            "进程：{}{}",
-                            if p.exe.is_empty() { "未知" } else { &p.exe },
-                            p.pids
-                                .first()
-                                .map(|x| format!("（PID {x}）"))
-                                .unwrap_or_default()
-                        ))
-                        .size(11.0)
-                        .color(theme::DIM),
-                    )
-                    .wrap(),
-                );
-                if !p.user.is_empty() {
-                    ui.label(RichText::new(format!("用户：{}", p.user)).size(11.0).color(theme::DIM));
-                }
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!("远端：{}", p.remote))
-                        .size(11.0)
-                        .color(theme::DIM),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "上传：{} · 下行：{} · 长连接 {} 秒",
-                        human_bytes(p.bytes_up),
-                        human_bytes(p.bytes_down),
-                        p.duration_secs
-                    ))
-                    .size(11.0)
-                    .color(theme::DIM),
-                );
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("判定：{}", p.reason))
-                            .size(11.0)
-                            .color(theme::WARN),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(10.0);
-                let mut checked = self.evidence_checked;
-                ui.horizontal(|ui| {
-                    if toggle_switch(ui, &mut checked) {
-                        self.evidence_checked = checked;
-                        cmd = Some(Cmd::EvidenceToggle {
-                            prompt_id: p.id,
-                            on: checked,
-                        });
-                    }
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new("事件追溯（开启取证）")
-                            .size(11.5)
-                            .color(theme::TEXT),
-                    );
-                });
-                if checked || p.tracing {
-                    ui.add_space(5.0);
-                    let dir = if p.evidence_dir.is_empty() {
-                        r"%ProgramData%\SkynetFirewall\evidence".to_string()
-                    } else {
-                        p.evidence_dir.clone()
-                    };
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("保存地址").size(10.5).color(theme::FAINT));
-                        egui::Frame::NONE
-                            .fill(theme::FIELD)
-                            .stroke(Stroke::new(1.0, theme::FIELD_BORDER))
-                            .inner_margin(Margin::symmetric(6, 4))
-                            .show(ui, |ui| {
-                                ui.set_width(420.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(fit_text(&dir, 408.0, 10.5))
-                                            .size(10.5)
-                                            .color(theme::DIM),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(&dir);
+                        ui.set_width(width - 40.0);
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Image::new((tex.id(), vec2(22.0, 22.0))));
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("是否允许该应用上传数据？")
+                                    .size(15.0)
+                                    .strong()
+                                    .color(theme::TEXT),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                Frame::NONE
+                                    .fill(theme::DANGER.gamma_multiply(0.14))
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        theme::DANGER.gamma_multiply(0.45),
+                                    ))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::symmetric(8, 3))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("● 已阻断")
+                                                .size(10.5)
+                                                .color(theme::DANGER),
+                                        );
+                                    });
                             });
-                        if folder_icon_button(ui) {
-                            if let Some(picked) = crate::platform::pick_folder(&dir) {
-                                cmd = Some(Cmd::EvidenceDir { path: picked });
+                        });
+                        ui.add_space(14.0);
+                        let app_name = if p.app_name.is_empty() {
+                            "未知应用"
+                        } else {
+                            p.app_name.as_str()
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(
+                                RichText::new(app_name)
+                                    .size(13.0)
+                                    .strong()
+                                    .color(theme::TEXT),
+                            );
+                            if !p.publisher.is_empty() {
+                                Frame::NONE
+                                    .fill(theme::DOCK)
+                                    .stroke(Stroke::new(1.0, theme::SEP))
+                                    .corner_radius(CornerRadius::same(3))
+                                    .inner_margin(Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(format!("发布者 {}", p.publisher))
+                                                .size(10.5)
+                                                .color(theme::DIM),
+                                        );
+                                    });
                             }
+                        });
+                        ui.add_space(4.0);
+                        let mut detail = String::new();
+                        if !p.exe.is_empty() {
+                            detail.push_str(&p.exe);
                         }
+                        if let Some(pid) = p.pids.first() {
+                            if !detail.is_empty() {
+                                detail.push_str(" · ");
+                            }
+                            detail.push_str(&format!("PID {pid}"));
+                        }
+                        if !p.user.is_empty() {
+                            if !detail.is_empty() {
+                                detail.push_str(" · ");
+                            }
+                            detail.push_str(&p.user);
+                        }
+                        if !detail.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(detail)
+                                        .size(10.5)
+                                        .monospace()
+                                        .color(theme::FAINT),
+                                )
+                                .truncate(),
+                            );
+                        }
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("远端").size(11.0).color(theme::FAINT));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&p.remote)
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(theme::TEXT),
+                                )
+                                .wrap(),
+                            );
+                        });
+                        ui.add_space(10.0);
+                        let (sep_rect, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), 1.0),
+                            Sense::hover(),
+                        );
+                        ui.painter().rect_filled(sep_rect, 0.0, theme::SEP);
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            for (label, value) in [
+                                ("后台上传", human_bytes(p.bytes_up)),
+                                ("下行", human_bytes(p.bytes_down)),
+                                ("长连接", format!("{} 秒", p.duration_secs)),
+                            ] {
+                                Frame::NONE
+                                    .fill(theme::ROW_ALT)
+                                    .stroke(Stroke::new(1.0, theme::SEP))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin::symmetric(8, 4))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{label} {value}"))
+                                                .size(11.0)
+                                                .color(theme::TEXT),
+                                        );
+                                    });
+                            }
+                        });
+                        ui.add_space(10.0);
+                        Frame::NONE
+                            .fill(theme::WARN.gamma_multiply(0.12))
+                            .stroke(Stroke::new(1.0, theme::WARN.gamma_multiply(0.45)))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    Frame::NONE
+                                        .fill(theme::WARN)
+                                        .corner_radius(CornerRadius::same(3))
+                                        .inner_margin(Margin::symmetric(5, 1))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new("判定")
+                                                    .size(10.0)
+                                                    .strong()
+                                                    .color(theme::BG),
+                                            );
+                                        });
+                                    ui.add_space(4.0);
+                                    let reason = if p.reason.is_empty() {
+                                        "该应用正在后台上传数据"
+                                    } else {
+                                        p.reason.as_str()
+                                    };
+                                    ui.label(
+                                        RichText::new(reason).size(12.0).strong().color(
+                                            Color32::from_rgb(0xff, 0xd5, 0x8a),
+                                        ),
+                                    );
+                                });
+                            });
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("仅基于行为元数据，未检查加密内容")
+                                .size(10.5)
+                                .color(theme::FAINT),
+                        );
+                        ui.add_space(14.0);
+                        let total_w = ui.available_width();
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let deny_w = (total_w * 0.57).max(180.0);
+                            let allow_w = (total_w - deny_w - 10.0).max(120.0);
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("否 / 拦截（默认）")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(Color32::from_rgb(0xff, 0xd0, 0xd0)),
+                                    )
+                                    .fill(Color32::from_rgb(0x47, 0x34, 0x34))
+                                    .min_size(vec2(deny_w, 34.0)),
+                                )
+                                .clicked()
+                            {
+                                cmd = Some(Cmd::ConsentDecision {
+                                    id: p.id,
+                                    allow: false,
+                                });
+                            }
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("是 / 允许").size(12.0).color(theme::TEXT),
+                                    )
+                                    .fill(theme::FIELD)
+                                    .min_size(vec2(allow_w, 34.0)),
+                                )
+                                .clicked()
+                            {
+                                cmd = Some(Cmd::ConsentDecision {
+                                    id: p.id,
+                                    allow: true,
+                                });
+                            }
+                        });
                     });
-                }
-                ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(
-                            "关闭时不保存逐连接高频日志；开启后只记录本事件相关元数据到上面的保存地址，默认 15 分钟自动停止。",
-                        )
-                        .size(10.0)
-                        .color(theme::FAINT),
-                    )
-                    .wrap(),
-                );
-                if self.snap.evidence_active {
-                    ui.label(
-                        RichText::new(format!("● {}", self.snap.evidence_label))
-                            .size(10.5)
-                            .color(theme::WARN),
-                    );
-                }
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            Button::new(RichText::new("否 / 拦截（默认）").size(12.0).color(theme::TEXT))
-                                .fill(theme::ROW_SEL)
-                                .min_size(vec2(150.0, 28.0)),
-                        )
-                        .clicked()
-                    {
-                        cmd = Some(Cmd::ConsentDecision {
-                            id: p.id,
-                            allow: false,
-                        });
-                    }
-                    ui.add_space(8.0);
-                    if ui
-                        .add(
-                            Button::new(RichText::new("是 / 允许").size(12.0).color(theme::TEXT))
-                                .fill(theme::FIELD)
-                                .min_size(vec2(120.0, 28.0)),
-                        )
-                        .clicked()
-                    {
-                        cmd = Some(Cmd::ConsentDecision {
-                            id: p.id,
-                            allow: true,
-                        });
-                    }
-                });
+            });
+        if let Some(c) = cmd {
+            self.send(c);
+        }
+    }
+
+    fn privacy_view(&mut self, ui: &mut Ui) {
+        let rules = self.snap.privacy_rules.clone();
+        let pending = self.snap.consent.is_some();
+        let mut cmd: Option<Cmd> = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                Frame::NONE
+                    .fill(theme::BG)
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("上传授权").size(16.0).strong().color(theme::TEXT));
+                        ui.label(
+                            RichText::new("默认保护：可疑后台上传先拦截，再由你决定是否允许")
+                                .size(11.0)
+                                .color(theme::FAINT),
+                        );
+                        ui.add_space(12.0);
+                        Frame::NONE
+                            .fill(theme::ROW_ALT)
+                            .stroke(Stroke::new(1.0, theme::SEP))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(if pending { "待处理请求 · 1" } else { "待处理请求 · 0" })
+                                            .size(12.0)
+                                            .strong()
+                                            .color(theme::TEXT),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(if pending { "有上传请求等待决定" } else { "当前没有待处理请求" })
+                                                .size(11.0)
+                                                .color(if pending { theme::WARN } else { theme::FAINT }),
+                                        );
+                                    });
+                                });
+                            });
+                        ui.add_space(12.0);
+                        Frame::NONE
+                            .fill(theme::ROW_ALT)
+                            .stroke(Stroke::new(1.0, theme::SEP))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(format!("授权规则 · {}", rules.len()))
+                                        .size(12.0)
+                                        .strong()
+                                        .color(theme::TEXT),
+                                );
+                                ui.label(
+                                    RichText::new("所有“允许 / 拦截”决定都从这里管理；撤销后下一次上传会重新询问。")
+                                        .size(10.5)
+                                        .color(theme::FAINT),
+                                );
+                                ui.add_space(6.0);
+                                if rules.is_empty() {
+                                    ui.label(RichText::new("还没有授权规则。").size(11.0).color(theme::FAINT));
+                                }
+                                for r in &rules {
+                                    ui.separator();
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(&r.app).size(12.0).color(theme::TEXT));
+                                        ui.label(
+                                            RichText::new(if r.allow { "允许" } else { "拦截" })
+                                                .size(10.5)
+                                                .color(if r.allow { theme::OK } else { theme::DANGER }),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui.add(Button::new(RichText::new("撤销").size(11.0).color(theme::DANGER)).fill(theme::FIELD)).clicked() {
+                                                cmd = Some(Cmd::PrivacySet { app: r.app.clone(), allow: None });
+                                            }
+                                            let flip = if r.allow { "改为拦截" } else { "改为允许" };
+                                            if ui.add(Button::new(RichText::new(flip).size(11.0).color(theme::TEXT)).fill(theme::FIELD)).clicked() {
+                                                cmd = Some(Cmd::PrivacySet { app: r.app.clone(), allow: Some(!r.allow) });
+                                            }
+                                        });
+                                    });
+                                }
+                            });
                     });
             });
         if let Some(c) = cmd {
@@ -1547,7 +1697,7 @@ impl Sentinel {
 
     fn top_bar(&mut self, ui: &mut Ui) {
         egui::Panel::top("bar")
-            .exact_size(46.0)
+            .exact_size(54.0)
             .frame(
                 Frame::NONE
                     .fill(theme::DOCK)
@@ -1742,37 +1892,42 @@ impl Sentinel {
 
         let cur_up = self.total.up.last().copied().unwrap_or(0.0);
         let cur_down = self.total.down.last().copied().unwrap_or(0.0);
-        let peak_down = self.total.down.iter().copied().fold(0.0_f64, f64::max);
-        let peak_up = self.total.up.iter().copied().fold(0.0_f64, f64::max);
+        let up = human_rate(cur_up);
+        let down = human_rate(cur_down);
 
         p.text(
-            pos2(rect.left() + 10.0, rect.top() + 12.0),
-            Align2::LEFT_CENTER,
+            pos2(rect.left() + 14.0, rect.top() + 8.0),
+            Align2::LEFT_TOP,
             "全机流量 · 近 1 分钟",
-            FontId::proportional(10.5),
-            theme::FAINT,
+            FontId::proportional(12.0),
+            theme::TEXT,
+        );
+        let rate_y = rect.top() + 15.0;
+        let up_text = format!("↑ {} {}", up.0, up.1);
+        p.text(
+            pos2(rect.left() + 146.0, rate_y),
+            Align2::LEFT_CENTER,
+            &up_text,
+            FontId::monospace(11.5),
+            Color32::from_rgb(0xff, 0x9a, 0x8a),
+        );
+        let up_w = up_text.chars().count() as f32 * 7.0;
+        let down_text = format!("↓ {} {}", down.0, down.1);
+        p.text(
+            pos2(rect.left() + 146.0 + up_w + 14.0, rate_y),
+            Align2::LEFT_CENTER,
+            &down_text,
+            FontId::monospace(11.5),
+            Color32::from_rgb(0x7f, 0xd9, 0x9a),
         );
 
-        // 速率读数竖排三行，贴在波形右端：横排三列太占宽度，还得靠大间距分隔。
-        // 竖排后图标左对齐成一竖列，数值右对齐成一竖列，两列都稳。
-        let block = Rect::from_min_max(
-            pos2(rect.right() - 10.0 - RATE_BLOCK_W, rect.top() + 6.0),
-            pos2(rect.right() - 10.0, rect.top() + 6.0 + RATE_LINE_H * 3.0),
-        );
-        // 颜色跟着曲线走：上行蓝、下行绿，图标、数字、单位同一色，一眼对得上图。
-        rate_line(&p, block, 0, "↑", cur_up, theme::ACCENT);
-        rate_line(&p, block, 1, "↓", cur_down, theme::OK);
-        // 峰值没有方向，保持中性灰。标签用「↑ ₚ」（向下标 peak），比两个汉字省宽度。
-        rate_line(&p, block, 2, "↑ ₚ", peak_down.max(peak_up), theme::FAINT);
-
-        // 波形右边给读数块让位，两者水平不重叠，纵向可以共用高度。
         let chart = Rect::from_min_max(
-            pos2(rect.left() + 10.0, rect.top() + 22.0),
-            pos2(block.left() - 10.0, rect.bottom() - 8.0),
+            pos2(rect.left(), rect.top() + 24.0),
+            pos2(rect.right(), rect.bottom()),
         );
         if self.total.up.len() < 10 {
             p.text(
-                pos2(chart.left(), chart.center().y),
+                pos2(chart.left() + 14.0, chart.center().y),
                 Align2::LEFT_CENTER,
                 "采集中…",
                 FontId::proportional(10.0),
@@ -1806,6 +1961,7 @@ impl Sentinel {
         // 右键菜单只置标志，动作在循环外做，避免借 self 的 UI 闭包里再借一次。
         let mut ctx_block: Option<String> = None;
         let mut ctx_kill: Option<String> = None;
+        let mut ctx_priv: Option<(String, u8)> = None;
 
         // 三个筛子：搜索词（名字/厂商/用户）、有流量、只看他人。
         // 过滤只影响显示，不影响采集与拦截状态。
@@ -1854,6 +2010,13 @@ impl Sentinel {
                         theme::ROW_ALT
                     };
                     ui.painter().rect_filled(rect, 0.0, bg);
+                    if sel {
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(rect.min, vec2(2.0, rect.height())),
+                            0.0,
+                            theme::OK,
+                        );
+                    }
 
                     // 整行可点：列表只负责选，操控在右侧详情卡里
                     let row_resp = ui.interact(rect, ui.id().with(("row", idx)), Sense::click());
@@ -1915,6 +2078,37 @@ impl Sentinel {
                             ctx_kill = Some(app.key.clone());
                             ui.close();
                         }
+                        ui.separator();
+                        let pu = self.priv_ui.get(&app.key).copied().unwrap_or_default();
+                        let (ul, uf) = if pu.upload_allowed {
+                            ("禁止上传", theme::WARN)
+                        } else {
+                            ("允许上传", theme::DIM)
+                        };
+                        if action_button(ui, ActionIcon::Ban, ul, uf, "切换上传权限") {
+                            ctx_priv = Some((app.key.clone(), 0));
+                            ui.close();
+                        }
+                        if pu.upload_allowed {
+                            let (ll, lf) = if pu.upload_limit.is_some() {
+                                ("取消上行限速", theme::DIM)
+                            } else {
+                                ("上行限速 10 KB/s", theme::DIM)
+                            };
+                            if action_button(ui, ActionIcon::Check, ll, lf, "切换上行限速") {
+                                ctx_priv = Some((app.key.clone(), 1));
+                                ui.close();
+                            }
+                        }
+                        let (cl, cf) = if pu.long_conn {
+                            ("禁止长连接", theme::WARN)
+                        } else {
+                            ("允许长连接", theme::DIM)
+                        };
+                        if action_button(ui, ActionIcon::Ban, cl, cf, "切换后台长连接") {
+                            ctx_priv = Some((app.key.clone(), 2));
+                            ui.close();
+                        }
                     });
 
                     // 列表行不弹 tooltip：右侧详情卡已经承担完整信息，
@@ -1933,7 +2127,8 @@ impl Sentinel {
                     }
                     let mut name_x = if app.mine { x } else { x + 10.0 };
                     // 服务 / 应用 / 系统：类型徽标放在名字前面，名字列宽相应缩短。
-                    name_x += kind_badge(ui, app.kind, name_x, y) + 5.0;
+                    name_x += kind_badge(ui, app.kind, name_x, y) + 4.0;
+                    name_x += app_icon(ui, &app.name, name_x, y) + 4.0;
                     // 监听敏感端口的应用名字用警示色，扫一眼就能挑出来
                     let has_risk = app
                         .listen_ports
@@ -1956,6 +2151,66 @@ impl Sentinel {
                         false,
                         12.0,
                     );
+                    if !app.blocked {
+                        let mut ix = x + C_NAME - 4.0;
+                        let p = ui.painter();
+                        let pu = self.priv_ui.get(&app.key).copied().unwrap_or_default();
+                        if !pu.upload_allowed {
+                            p.text(
+                                pos2(ix, y),
+                                Align2::RIGHT_CENTER,
+                                "↑",
+                                FontId::proportional(10.5),
+                                theme::WARN,
+                            );
+                            ix -= 11.0;
+                        } else if pu.upload_limit.is_some() {
+                            p.text(
+                                pos2(ix, y),
+                                Align2::RIGHT_CENTER,
+                                "↑",
+                                FontId::proportional(10.5),
+                                Color32::from_rgb(0x7f, 0xb8, 0xc9),
+                            );
+                            ix -= 11.0;
+                        }
+                        if app.conns > 1 {
+                            p.text(
+                                pos2(ix, y),
+                                Align2::RIGHT_CENTER,
+                                "链",
+                                FontId::proportional(9.5),
+                                Color32::from_rgb(0xd9, 0xb8, 0xf0),
+                            );
+                            ix -= 12.0;
+                        }
+                        for s in &self.snap.sensors {
+                            if s.app_name == app.name {
+                                let (g, c) = match s.kind {
+                                    crate::model::SensorKind::Microphone => {
+                                        ("麦", Color32::from_rgb(0xe0, 0xa9, 0x4a))
+                                    }
+                                    crate::model::SensorKind::Camera => {
+                                        ("摄", Color32::from_rgb(0xe4, 0x8b, 0x8b))
+                                    }
+                                    crate::model::SensorKind::Location => {
+                                        ("位", Color32::from_rgb(0x7f, 0xb2, 0xe5))
+                                    }
+                                    crate::model::SensorKind::Accelerometer => {
+                                        ("加", Color32::from_rgb(0x9f, 0xd6, 0xa9))
+                                    }
+                                };
+                                p.text(
+                                    pos2(ix, y),
+                                    Align2::RIGHT_CENTER,
+                                    g,
+                                    FontId::proportional(9.5),
+                                    c,
+                                );
+                                ix -= 12.0;
+                            }
+                        }
+                    }
                     x += C_NAME;
 
                     cell_text(
@@ -2047,6 +2302,14 @@ impl Sentinel {
                 self.toggle_block(&app);
             }
         }
+        if let Some((key, kind)) = ctx_priv {
+            let e = self.priv_ui.entry(key).or_default();
+            match kind {
+                0 => e.upload_allowed = !e.upload_allowed,
+                1 => e.upload_limit = if e.upload_limit.is_some() { None } else { Some(10) },
+                _ => e.long_conn = !e.long_conn,
+            }
+        }
         if let Some(key) = ctx_kill {
             if let Some(app) = self.snap.apps.iter().find(|a| a.key == key).cloned() {
                 self.selected = Some(key);
@@ -2072,17 +2335,17 @@ impl Sentinel {
         let Some(app) = self.snap.apps.iter().find(|a| a.key == sel).cloned() else {
             return;
         };
-        let ev_active = self.snap.evidence_active && self.snap.evidence_target == app.key;
-        let ev_dir = self.snap.evidence_session_dir.clone();
         let mut close_req = false;
         let mut block_req = false;
         let mut kill_req = false;
+        let mut pref = self.priv_ui.get(&app.key).copied().unwrap_or_default();
+        let mut pref_changed = false;
         egui::Panel::right("detail")
-            .exact_size(300.0)
+            .exact_size(332.0)
             .resizable(false)
             .frame(
                 Frame::NONE
-                    .fill(theme::DOCK)
+                    .fill(theme::ROW)
                     .inner_margin(Margin::symmetric(12, 12))
                     .stroke(Stroke::new(1.0, theme::SEP)),
             )
@@ -2144,17 +2407,6 @@ impl Sentinel {
                                         );
                                     });
                             }
-                            if ev_active {
-                                egui::Frame::NONE
-                                    .fill(theme::WARN.gamma_multiply(0.16))
-                                    .corner_radius(CornerRadius::same(3))
-                                    .inner_margin(Margin::symmetric(5, 1))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new("取证中").size(10.0).color(theme::WARN),
-                                        );
-                                    });
-                            }
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(&sub).size(11.0).color(theme::FAINT),
@@ -2193,10 +2445,8 @@ impl Sentinel {
                         }
 
                         ui.add_space(10.0);
+                        kv_sep(ui);
                         kv(ui, "可执行文件", &short_exe(&app.exe));
-                        if !app.session.is_empty() {
-                            kv(ui, "会话", &app.session);
-                        }
                         kv(
                             ui,
                             "用户",
@@ -2215,60 +2465,99 @@ impl Sentinel {
                                 "正常"
                             },
                         );
-                        if ev_active {
-                            kv(ui, "取证", "正在取证");
-                            kv(ui, "证据保存", &ev_dir);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("端口").size(11.0).color(theme::FAINT));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let mut on = app.blocked;
+                                if toggle_switch(ui, &mut on) {
+                                    block_req = true;
+                                }
+                                ui.label(
+                                    RichText::new(if app.blocked { "已拦截" } else { "拦截" })
+                                        .size(11.0)
+                                        .color(if app.blocked {
+                                            theme::DANGER
+                                        } else {
+                                            theme::DIM
+                                        }),
+                                );
+                            });
+                        });
+                        if !app.blocked {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("长连接").size(11.0).color(theme::FAINT));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let mut on = pref.long_conn;
+                                    if toggle_switch(ui, &mut on) {
+                                        pref.long_conn = on;
+                                        pref_changed = true;
+                                    }
+                                    ui.label(
+                                        RichText::new(if pref.long_conn { "后台长连接" } else { "已禁止" })
+                                            .size(11.0)
+                                            .color(if pref.long_conn { theme::DIM } else { theme::FAINT }),
+                                    );
+                                });
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("上行").size(11.0).color(theme::FAINT));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let mut on = pref.upload_allowed;
+                                    if toggle_switch(ui, &mut on) {
+                                        pref.upload_allowed = on;
+                                        pref_changed = true;
+                                    }
+                                    ui.label(
+                                        RichText::new(if pref.upload_allowed { "允许上传" } else { "已禁止上传" })
+                                            .size(11.0)
+                                            .color(if pref.upload_allowed { theme::DIM } else { theme::DANGER }),
+                                    );
+                                });
+                            });
+                            if pref.upload_allowed {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("上行限速").size(11.0).color(theme::FAINT));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let mut on = pref.upload_limit.is_some();
+                                        if toggle_switch(ui, &mut on) {
+                                            pref.upload_limit = if on { Some(10) } else { None };
+                                            pref_changed = true;
+                                        }
+                                        ui.label(
+                                            RichText::new(match pref.upload_limit {
+                                                Some(r) => format!("限速 {r} KB/s"),
+                                                None => "不限速".into(),
+                                            })
+                                            .size(11.0)
+                                            .color(if pref.upload_limit.is_some() { theme::DIM } else { theme::FAINT }),
+                                        );
+                                    });
+                                });
+                                if pref.upload_limit.is_some() {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(2.0);
+                                        for r in [1u32, 10, 50] {
+                                            let active = pref.upload_limit == Some(r);
+                                            if choice_chip(ui, &format!("{r} KB/s"), active) {
+                                                pref.upload_limit = Some(r);
+                                                pref_changed = true;
+                                            }
+                                        }
+                                    });
+                                    ui.label(
+                                        RichText::new("仅限制上行带宽；握手、ACK 与下行不受影响")
+                                            .size(10.0)
+                                            .color(theme::FAINT),
+                                    );
+                                }
+                            }
                         }
                         kv(
                             ui,
                             "进程",
                             &format!("{} 个 · PID {}", app.pids.len(), pid_list(&app.pids)),
                         );
-                        let conn_label = if app.conn_list.len() < app.conns {
-                            format!("{} 条 · 显示 {}", app.conns, app.conn_list.len())
-                        } else {
-                            format!("{} 条", app.conns)
-                        };
-                        kv(ui, "连接", &conn_label);
-                        // 只有事件源真的在跑才显示；没有就别摆一个恒为 0 的噪音行
-                        let conns_per_min =
-                            self.conn_rings.get(&app.key).map(|r| r.sum()).unwrap_or(0);
-                        if conns_per_min > 0 {
-                            kv(ui, "新建连接", &format!("{conns_per_min} / 分钟"));
-                        }
-                        kv(ui, "监听端口", &ports_detail(&app.listen_ports));
-                        if !app.domains.is_empty() {
-                            // 跟端口一个口径：前三个列出，多了给计数，别撑爆一行
-                            let head = app
-                                .domains
-                                .iter()
-                                .take(3)
-                                .cloned()
-                                .collect::<Vec<_>>()
-                                .join("、");
-                            let shown = if app.domains.len() > 3 {
-                                format!("{head} 等 {} 个", app.domains.len())
-                            } else {
-                                head
-                            };
-                            kv(ui, "域名", &shown);
-                        }
-                        let risky_ports: Vec<u16> = app
-                            .listen_ports
-                            .iter()
-                            .copied()
-                            .filter(|p| crate::risk::risk(*p).is_some())
-                            .collect();
-                        let grouped = crate::risk::describe_grouped(&risky_ports);
-                        if !grouped.is_empty() {
-                            ui.label(RichText::new("服务端口").size(11.0).color(theme::DANGER));
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(grouped).size(10.5).color(theme::DANGER),
-                                )
-                                .wrap(),
-                            );
-                        }
+                        kv_sep(ui);
                         kv(ui, "累计上行", &human_bytes(app.total_up));
                         kv(ui, "累计下行", &human_bytes(app.total_down));
                     }); // detail_top
@@ -2342,25 +2631,18 @@ impl Sentinel {
                 // 一行装三样：连接标签、tcp/udp 切换按钮（点一下换一边）、右端的方向控件。
                 // 方向控件用 right_to_left 贴右缘——详情卡的内容宽度就等于 terminal 窗体的宽度，
                 // 所以它的右端和窗体的右边框是同一条竖线。
-                let mut flip_tab = false;
+                let mut new_tab: Option<ConnTab> = None;
                 let mut set_sort: Option<ConnSort> = None;
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("连接").size(11.5).color(theme::DIM));
-                    ui.add_space(4.0);
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    // 按钮保留原来单个页签的宽度：合并省下的那一格正好给方向控件
-                    let half = (ui.available_width() - 6.0) / 2.0;
-                    let (name, n) = match self.conn_tab {
-                        ConnTab::Tcp => ("tcp", tcp.len()),
-                        ConnTab::Udp => ("udp", udp.len()),
-                    };
-                    if tab_button(ui, name, n, true, half) {
-                        flip_tab = true;
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let tcp_active = self.conn_tab == ConnTab::Tcp;
+                    if choice_chip(ui, &format!("TCP {}", tcp.len()), tcp_active) {
+                        new_tab = Some(ConnTab::Tcp);
+                    }
+                    if choice_chip(ui, &format!("UDP {}", udp.len()), !tcp_active) {
+                        new_tab = Some(ConnTab::Udp);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // 右端必须贴住边界：item_spacing 会在布局右缘留出同样的空隙，
-                        // 那会让方向控件比 terminal 窗体的右边框短一截（实测差 12.8px）。
-                        // 所以这里清零，间距用手动 add_space 给。
                         ui.spacing_mut().item_spacing.x = 0.0;
                         let now = std::time::Instant::now();
                         let fixed = self.blink_fixed;
@@ -2378,25 +2660,25 @@ impl Sentinel {
                             ui,
                             "下行",
                             self.conn_sort == ConnSort::Down,
-                            theme::OK,
+                            Color32::from_rgb(0x7f, 0xd9, 0x9a),
                             down,
                         ) {
                             set_sort = Some(ConnSort::Down);
                         }
-                        ui.add_space(8.0 * 1.6); // 原 item_spacing 的 1.6 倍
+                        ui.add_space(5.0);
                         if dir_chip(
                             ui,
                             "上行",
                             self.conn_sort == ConnSort::Up,
-                            theme::ACCENT,
+                            Color32::from_rgb(0xff, 0x9a, 0x8a),
                             up,
                         ) {
                             set_sort = Some(ConnSort::Up);
                         }
                     });
                 });
-                if flip_tab {
-                    self.conn_tab = next_tab(self.conn_tab);
+                if let Some(t) = new_tab {
+                    self.conn_tab = t;
                 }
                 if let Some(s) = set_sort {
                     self.conn_sort = s;
@@ -2436,6 +2718,7 @@ impl Sentinel {
                         egui::ScrollArea::vertical()
                             .id_salt("connterm")
                             .auto_shrink([false, false])
+                            .max_height(148.0)
                             .show_rows(ui, CONN_ROW_H, shown.len(), |ui, range| {
                                 for i in range {
                                     if let Some(c) = shown.get(i) {
@@ -2451,6 +2734,9 @@ impl Sentinel {
         if close_req {
             self.detail_open = false;
             self.kill_confirm = None;
+        }
+        if pref_changed {
+            self.priv_ui.insert(app.key.clone(), pref);
         }
         if block_req {
             self.toggle_block(&app);
@@ -2592,8 +2878,8 @@ fn decode_icon(png_bytes: &[u8]) -> Option<egui::ColorImage> {
 /// 只有「应用」和「带宽」两列可点：前者按名字排，后者按当前带宽排；
 /// 再点一次回到默认的累计流量顺序。
 fn header_row(ui: &mut Ui, wave_w: f32, sort: SortBy) -> Option<SortBy> {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, theme::CHROME);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 31.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(0x33, 0x37, 0x33));
     let y = rect.center().y;
     let mut x = rect.left() + PAD_L;
     let mut clicked = None;
@@ -2695,6 +2981,43 @@ fn kind_badge(ui: &Ui, kind: AppKind, x: f32, y: f32) -> f32 {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn app_icon(ui: &Ui, name: &str, x: f32, y: f32) -> f32 {
+    let lower = name.to_lowercase();
+    let (bg, glyph, fg) = if lower.contains("chrome") {
+        (Color32::from_rgb(0x2b, 0x5a, 0x3a), "C", Color32::from_rgb(0xf3, 0xf5, 0xf2))
+    } else if lower.contains("weixin") || lower.contains("wechat") {
+        (Color32::from_rgb(0x07, 0xc1, 0x60), "微", Color32::WHITE)
+    } else if lower.contains("feishu") {
+        (Color32::from_rgb(0x33, 0x70, 0xff), "飞", Color32::WHITE)
+    } else if lower.contains("python") {
+        (Color32::from_rgb(0x2b, 0x3a, 0x55), "Py", Color32::from_rgb(0xff, 0xd4, 0x3b))
+    } else if lower.contains("tim") {
+        (Color32::from_rgb(0x12, 0xb7, 0xf5), "T", Color32::WHITE)
+    } else if lower.contains("wps") {
+        (Color32::from_rgb(0xd9, 0x4b, 0x3d), "W", Color32::WHITE)
+    } else if lower.contains("360") {
+        (Color32::from_rgb(0x2f, 0x9e, 0x44), "360", Color32::WHITE)
+    } else if lower.contains("spool") {
+        (Color32::from_rgb(0x4a, 0x43, 0x36), "印", Color32::from_rgb(0xf0, 0xe0, 0xb8))
+    } else if lower.contains("svchost") || lower.contains("system") || lower.contains("csrss") {
+        (Color32::from_rgb(0x3a, 0x46, 0x58), "系", Color32::from_rgb(0xdf, 0xe8, 0xf5))
+    } else {
+        (Color32::from_rgb(0x44, 0x50, 0x4a), "▣", Color32::from_rgb(0xd7, 0xe2, 0xd8))
+    };
+    let r = Rect::from_center_size(pos2(x + 9.0, y), vec2(18.0, 18.0));
+    let p = ui.painter();
+    p.rect_filled(r, CornerRadius::same(4), bg);
+    let size = if glyph.len() > 2 { 7.5 } else { 10.0 };
+    p.text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::proportional(size),
+        fg,
+    );
+    21.0
+}
+
 fn cell_text(ui: &Ui, x: f32, y: f32, w: f32, text: &str, color: Color32, right: bool, size: f32) {
     let (pos, align) = if right {
         (pos2(x + w, y), Align2::RIGHT_CENTER)
@@ -2789,6 +3112,7 @@ fn sparkline(ui: &Ui, rect: Rect, up: &[f64], down: &[f64]) {
 /// 读数块里的一行：图标贴左、数值右对齐到单位区左侧、单位贴右端。
 ///
 /// 三行共用同一块矩形，图标自然对齐成一竖列，数值右端也对齐成一竖列。
+#[allow(dead_code)]
 fn rate_line(p: &egui::Painter, block: Rect, row: usize, label: &str, bps: f64, color: Color32) {
     let (v, u) = human_rate(bps);
     let cy = block.top() + RATE_LINE_H * (row as f32 + 0.5);
@@ -3453,6 +3777,7 @@ fn sensor_history_card(ui: &mut Ui, snap: &Snapshot, now: u64) {
         });
 }
 
+#[allow(dead_code)]
 fn toggle_switch(ui: &mut Ui, on: &mut bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(38.0, 20.0), Sense::click());
     let resp = resp.on_hover_text("开启/关闭事件追溯取证");
@@ -3482,6 +3807,7 @@ fn toggle_switch(ui: &mut Ui, on: &mut bool) -> bool {
     }
 }
 
+#[allow(dead_code)]
 fn folder_icon_button(ui: &mut Ui) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 24.0), Sense::click());
     let resp = resp.on_hover_text("选择取证保存目录");
@@ -3579,6 +3905,7 @@ fn filter_chip_hint(ui: &mut Ui, label: &str, on: &mut bool, hint: Option<&str>)
 }
 
 /// 页签按钮：选中态用暗绿底 + 荧光绿字，未选中压成灰。返回是否被点。
+#[allow(dead_code)]
 fn tab_button(ui: &mut Ui, name: &str, n: usize, active: bool, w: f32) -> bool {
     let (fg, fill) = if active {
         (MATRIX, MATRIX_TAB_ON)
@@ -3600,6 +3927,7 @@ fn tab_button(ui: &mut Ui, name: &str, n: usize, active: bool, w: f32) -> bool {
 }
 
 /// tcp / udp 合成一个按钮之后，点一下换一边。
+#[allow(dead_code)]
 fn next_tab(t: ConnTab) -> ConnTab {
     match t {
         ConnTab::Tcp => ConnTab::Udp,
@@ -3785,6 +4113,13 @@ fn short_state(s: &str) -> &str {
     }
 }
 
+fn kv_sep(ui: &mut Ui) {
+    ui.add_space(7.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, theme::SEP);
+    ui.add_space(7.0);
+}
+
 fn kv(ui: &mut Ui, key: &str, value: &str) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(key).size(11.0).color(theme::FAINT));
@@ -3845,6 +4180,7 @@ mod tests {
             evidence_label: String::new(),
             evidence_target: String::new(),
             evidence_session_dir: String::new(),
+            privacy_rules: Vec::new(),
         }
     }
 
@@ -3893,9 +4229,9 @@ mod tests {
         let ctx = egui::Context::default();
         let mut s = Sentinel::for_test(snapshot(false));
         frame(&ctx, &mut s, vec![]);
-        // 第二行的中心：标题栏 34 + 工具栏 46 + 总览 96 + 间距 6 + 表头 24 + 行高 32 * 1.5。
+        // 第二行的中心：标题栏 42 + 工具栏 54 + 总览 114 + 间距 6 + 表头 31 + 行高 38 * 1.5。
         // 这几段高度都是写死的常量，改布局时必须同步改这里。
-        let pos = pos2(300.0, 34.0 + 46.0 + 96.0 + 6.0 + 24.0 + 32.0 * 1.5);
+        let pos = pos2(300.0, 42.0 + 54.0 + ROW_H * 3.0 + 6.0 + 31.0 + ROW_H * 1.5);
         let btn = |pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
