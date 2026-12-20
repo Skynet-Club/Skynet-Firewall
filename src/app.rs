@@ -2839,10 +2839,15 @@ impl Sentinel {
 
                 // tcp / udp 各占一个页签，一次只看一组。组内活跃的排前面——
                 // 否则一屏全是闲着的 LISTEN/UNCONN，在传数据的那几条被挤到看不见。
-                let mut tcp: Vec<&Conn> =
-                    app.conn_list.iter().filter(|c| c.proto == "tcp").collect();
-                let mut udp: Vec<&Conn> =
-                    app.conn_list.iter().filter(|c| c.proto != "tcp").collect();
+                // Demo：被拦截的应用终端直接空（连接已被切断），不再显示旧连接。
+                let (mut tcp, mut udp): (Vec<&Conn>, Vec<&Conn>) = if app.blocked {
+                    (Vec::new(), Vec::new())
+                } else {
+                    (
+                        app.conn_list.iter().filter(|c| c.proto == "tcp").collect(),
+                        app.conn_list.iter().filter(|c| c.proto != "tcp").collect(),
+                    )
+                };
                 // 排序由方向开关决定：两盏都亮按上下行合计，只亮一盏就按那一个方向。
                 let busy = |a: &&Conn, b: &&Conn| {
                     let ka = conn_metric(a, self.conn_dirs);
@@ -3679,7 +3684,13 @@ fn short_exe(exe: &str) -> String {
 fn terminal_frame() -> Frame {
     Frame::NONE
         .fill(MATRIX_BG)
-        .inner_margin(Margin::symmetric(7, 6))
+        // Demo 的 .terminal-panel：padding 8px 12px 10px（上/左右/下）。
+        .inner_margin(Margin {
+            left: 12,
+            right: 12,
+            top: 8,
+            bottom: 10,
+        })
 }
 
 /// 「关闭进程」的二次确认状态机。
@@ -4771,8 +4782,8 @@ fn compact_num(n: u64) -> String {
     }
 }
 
-/// 连接行行高：再密一点在 2x 屏上就分不清行界。
-const CONN_ROW_H: f32 = 13.0;
+/// 连接行行高：Demo 的 .term-body 是 10px/1.8 行高（≈18px），跟它对齐。
+const CONN_ROW_H: f32 = 18.0;
 /// 窗口很矮时终端至少给 4 行，避免内容区塌没。
 const MIN_TERM_BODY_H: f32 = CONN_ROW_H * 4.0;
 
@@ -4814,9 +4825,9 @@ fn conn_row(ui: &mut Ui, c: &Conn) {
         TERM_DOWN
     };
 
-    let mono = FontId::monospace(10.5);
+    let mono = FontId::monospace(10.0);
     // 箭头两个 ASCII 字符的宽，对端截断时要给它让位。
-    let arrow_w = 2.0 * char_w('-', 10.5);
+    let arrow_w = 2.0 * char_w('-', 10.0);
     p.text(pos2(x, cy), Align2::LEFT_CENTER, port, mono.clone(), main);
     p.text(
         pos2(x + PA_W, cy),
