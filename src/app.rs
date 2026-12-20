@@ -2956,31 +2956,37 @@ impl Sentinel {
                     };
 
                     // 连接行填满固定 148px 的 body（绿底由外层 terminal_frame 提供）。
-                    // 用 allocate_ui 卡死这块区域，别让 set_min/max_height 和 ScrollArea 打架。
+                    // allocate_ui 只按内容实际高度分配，会塌缩；改用 allocate_exact_size
+                    // 硬卡 148px，再 scope 进去画内容。
                     let full_w = ui.available_width();
-                    ui.allocate_ui(vec2(full_w, TERM_BODY_H), |ui| {
-                        if shown.is_empty() {
-                            ui.label(
-                                RichText::new(empty_hint)
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(MATRIX_DIM),
-                            );
-                        } else {
-                            // show_rows 只渲染可见范围：浏览器这种几百条连接的应用，
-                            // 全量绘制的开销是每帧几千次文字绘制，虚拟化后只剩几十次。
-                            egui::ScrollArea::vertical()
-                                .id_salt("connterm")
-                                .auto_shrink([false, false])
-                                .show_rows(ui, CONN_ROW_H, shown.len(), |ui, range| {
-                                    for i in range {
-                                        if let Some(c) = shown.get(i) {
-                                            conn_row(ui, c);
+                    let (body_rect, _) =
+                        ui.allocate_exact_size(vec2(full_w, TERM_BODY_H), Sense::hover());
+                    ui.scope_builder(
+                        egui::UiBuilder::new().max_rect(body_rect),
+                        |ui| {
+                            if shown.is_empty() {
+                                ui.label(
+                                    RichText::new(empty_hint)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(MATRIX_DIM),
+                                );
+                            } else {
+                                // show_rows 只渲染可见范围：浏览器这种几百条连接的应用，
+                                // 全量绘制的开销是每帧几千次文字绘制，虚拟化后只剩几十次。
+                                egui::ScrollArea::vertical()
+                                    .id_salt("connterm")
+                                    .auto_shrink([false, false])
+                                    .show_rows(ui, CONN_ROW_H, shown.len(), |ui, range| {
+                                        for i in range {
+                                            if let Some(c) = shown.get(i) {
+                                                conn_row(ui, c);
+                                            }
                                         }
-                                    }
-                                });
-                        }
-                    });
+                                    });
+                            }
+                        },
+                    );
                 });
                 if let Some(t) = new_tab {
                     self.conn_tab = t;
