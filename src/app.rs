@@ -246,6 +246,8 @@ fn layout_cols(avail: f32) -> Cols {
 
 pub struct Sentinel {
     helper: Option<Helper>,
+    /// 演示模式（FWMON_DEMO=1）：不连服务、塞假数据，截图对齐用。
+    demo: bool,
     snap: Snapshot,
     /// 当前主视图：网络页 / 传感器页
     view: ViewKind,
@@ -305,6 +307,12 @@ pub struct Sentinel {
     qa_back_at: Option<std::time::Instant>,
     /// QA：`FWMON_QA_QUIT=<秒>` 到点走托盘退出的同一条路径（量退出耗时、抓卡住的栈）。
     qa_quit_at: Option<std::time::Instant>,
+    /// QA：`FWMON_QA_SHOT=<路径>` 用 egui 自带截图，把稳定后的一帧存成 PNG 再退出。
+    /// 不依赖屏幕拷贝，窗口被别的窗口盖住也照拍不误。
+    qa_shot_path: Option<String>,
+    qa_shot_requested: bool,
+    /// 到点才请求截图：等 1x 缩放、字体加载和窗口尺寸都稳定下来。
+    qa_shot_at: Option<std::time::Instant>,
     /// 标题栏左侧的应用图标。第一次画时解码，之后复用同一个纹理。
     icon_tex: Option<egui::TextureHandle>,
     /// 进程图标缓存：exe 路径 → 纹理。`None` 表示提取失败（不再重试），退回占位图标。
@@ -411,23 +419,44 @@ impl Sentinel {
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
             .map(|secs| std::time::Instant::now() + std::time::Duration::from_secs_f32(secs));
-        let (helper, status) = match Helper::connect() {
-            Ok(h) => (Some(h), "正在连接服务…".to_string()),
-            Err(e) => (None, e),
+        // QA：FWMON_DEMO=1 时塞 Demo 假数据，不连服务，用来做像素级对齐截图。
+        let demo = std::env::var("FWMON_DEMO").ok().as_deref() == Some("1");
+        // FWMON_DEMO_NOMODAL=1：和 Demo 的 ?modal=0 一样，压掉授权弹窗（截图网络页基线用）。
+        let demo_nomodal = std::env::var("FWMON_DEMO_NOMODAL").ok().as_deref() == Some("1");
+        let (helper, status) = if demo {
+            (None, "演示数据".to_string())
+        } else {
+            match Helper::connect() {
+                Ok(h) => (Some(h), "正在连接服务…".to_string()),
+                Err(e) => (None, e),
+            }
         };
         // 服务没装/没启动时，界面自己按退避重试，不能只靠用户点「重连」。
-        let reconnect_at = helper
-            .is_none()
-            .then(|| std::time::Instant::now() + Duration::from_secs(1));
-        let snap = Snapshot::default();
-        let start_view = if std::env::var("FWMON_QA_VIEW").ok().as_deref() == Some("sensors") {
-            ViewKind::Sensors
+        let reconnect_at = if demo {
+            None
         } else {
-            ViewKind::Network
+            helper
+                .is_none()
+                .then(|| std::time::Instant::now() + Duration::from_secs(1))
         };
-        Self {
+        let snap = if demo {
+            let mut s = crate::demo::demo_snapshot();
+            if demo_nomodal {
+                s.consent = None;
+            }
+            s
+        } else {
+            Snapshot::default()
+        };
+        let start_view = match std::env::var("FWMON_QA_VIEW").ok().as_deref() {
+            Some("sensors") => ViewKind::Sensors,
+            Some("privacy") => ViewKind::Privacy,
+            _ => ViewKind::Network,
+        };
+        let mut this = Self {
             pinned,
             helper,
+            demo,
             snap,
             view: start_view,
             priv_ui: HashMap::new(),
@@ -464,6 +493,12 @@ impl Sentinel {
                 .map(|secs| {
                     std::time::Instant::now() + std::time::Duration::from_secs_f64(secs.max(0.0))
                 }),
+            qa_shot_path: std::env::var("FWMON_QA_SHOT").ok().filter(|s| !s.is_empty()),
+            qa_shot_requested: false,
+            qa_shot_at: std::env::var("FWMON_QA_SHOT")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|_| std::time::Instant::now() + Duration::from_secs(2)),
             icon_tex: None,
             app_icons: HashMap::new(),
             up_blink: None,
@@ -481,7 +516,27 @@ impl Sentinel {
             mini_pos: None,
             mini_drag_pending: false,
             mini_chrome_applied: false,
+        };
+        if demo {
+            let snap = this.snap.clone();
+            // 总览 + 每行心电都填上 Demo 的波形，别让图看起来是空的。
+            let (tu, td) = crate::demo::total_wave();
+            this.total.up = tu;
+            this.total.down = td;
+            for a in &snap.apps {
+                if let Some(w) = crate::demo::app_wave(&a.name) {
+                    let wave = this.waves.entry(a.key.clone()).or_default();
+                    wave.up = w;
+                    wave.down = vec![0.0; wave.up.len()];
+                }
+            }
+            // Demo 默认选中被拦截的「某输入法云组件.exe」，跟 HTML 的 selectedId:'ime' 一致。
+            if let Some(ime) = snap.apps.iter().find(|a| a.name == "某输入法云组件.exe") {
+                this.selected = Some(ime.key.clone());
+                this.user_picked = true;
+            }
         }
+        this
     }
 
     /// 测试用：不连采集器，直接塞一份快照进来跑帧。
@@ -489,6 +544,7 @@ impl Sentinel {
     pub(crate) fn for_test(snap: Snapshot) -> Self {
         Self {
             helper: None,
+            demo: false,
             snap,
             view: ViewKind::Network,
             priv_ui: HashMap::new(),
@@ -521,6 +577,9 @@ impl Sentinel {
             qa_box_at: None,
             qa_back_at: None,
             qa_quit_at: None,
+            qa_shot_path: None,
+            qa_shot_requested: false,
+            qa_shot_at: None,
             icon_tex: None,
             app_icons: HashMap::new(),
             up_blink: None,
@@ -874,9 +933,27 @@ impl Sentinel {
 
     pub fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        // 演示模式锁 1x：等 native_pixels_per_point 确立后再压（new() 里压会拿到 None，
+        // 除成 1.0 反而没效果）。每帧幂等，稳定后不再变化。
+        if self.demo {
+            ctx.set_pixels_per_point(1.0);
+        }
         self.pump(&ctx);
         self.expire_blink();
         self.try_reconnect();
+        // QA：到点用 egui 自带截图存一帧再退出（比屏幕拷贝可靠，不怕被别的窗口挡住）。
+        if let Some(path) = self.qa_shot_path.clone() {
+            if self.qa_shot_requested {
+                if let Some(img) = take_screenshot(&ctx) {
+                    save_png(&path, &img);
+                    self.qa_shot_path = None;
+                    self.quit_from_tray(&ctx);
+                }
+            } else if self.qa_shot_at.is_none_or(|at| std::time::Instant::now() >= at) {
+                self.qa_shot_requested = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            }
+        }
         // QA：到点走托盘「退出」的同一条路径，用来量退出耗时、抓卡住的栈
         if let Some(at) = self.qa_quit_at {
             if std::time::Instant::now() >= at {
@@ -1908,7 +1985,8 @@ impl Sentinel {
                             );
                         }
 
-                        if self.helper.is_none() {
+                        // 演示模式（有数据但没连服务）不显示「重连服务」——那不是断连。
+                        if self.helper.is_none() && !self.snap.privileged {
                             if ui
                                 .add(
                                     Button::new(RichText::new("重连服务").size(11.5))
@@ -2497,7 +2575,14 @@ impl Sentinel {
             .frame(
                 Frame::NONE
                     .fill(theme::ROW)
-                    .inner_margin(Margin::symmetric(12, 12))
+                    // Demo 的 .detail-scroll 是 16/12/16/16：左边和上边多 4px，
+                    // 让标题和左侧 KV 标签离面板边缘更远一点（对齐 HTML）。
+                    .inner_margin(Margin {
+                        left: 16,
+                        right: 12,
+                        top: 16,
+                        bottom: 12,
+                    })
                     .stroke(Stroke::new(1.0, theme::SEP)),
             )
             .show(ui, |ui| {
@@ -2994,6 +3079,39 @@ impl eframe::App for Sentinel {
 
 /// 解码内置的应用图标，做成纹理。
 ///
+/// 取出这一帧 egui 自己拍下的截图（如果这一帧有的话）。
+fn take_screenshot(ctx: &egui::Context) -> Option<std::sync::Arc<egui::ColorImage>> {
+    ctx.input(|i| {
+        i.raw.events.iter().find_map(|e| match e {
+            egui::Event::Screenshot { image, .. } => Some(image.clone()),
+            _ => None,
+        })
+    })
+}
+
+/// 把 egui 的截图写成 PNG（RGBA → PNG，逐字节拷，不做任何缩放）。
+fn save_png(path: &str, img: &egui::ColorImage) {
+    let [w, h] = img.size;
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for px in &img.pixels {
+        rgba.extend_from_slice(&[px.r(), px.g(), px.b(), px.a()]);
+    }
+    let Ok(file) = std::fs::File::create(path) else {
+        eprintln!("QA 截图失败：写不了 {path}");
+        return;
+    };
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let Ok(mut writer) = enc.write_header() else {
+        eprintln!("QA 截图失败：写 PNG 头失败");
+        return;
+    };
+    if writer.write_image_data(&rgba).is_err() {
+        eprintln!("QA 截图失败：写像素失败");
+    }
+}
+
 /// 用 64×64 的 PNG 而不是 16×16：这块屏幕是 2 倍缩放，17px 的点位实际要 34 像素。
 /// 图标本身是矢量，重新导出只要 `rsvg-convert -w 64 -h 64` 一条命令。
 fn load_app_icon(ctx: &egui::Context) -> egui::TextureHandle {

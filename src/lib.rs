@@ -13,6 +13,7 @@ compile_error!("skynet-firewall-for-Windows 只支持 Windows；Linux 版请用 
 
 pub mod app;
 pub mod client;
+pub mod demo;
 pub mod firewall;
 pub mod ledger;
 pub mod mini;

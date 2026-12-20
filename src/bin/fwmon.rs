@@ -12,7 +12,9 @@ fn main() -> eframe::Result {
     install_gui_diagnostics();
 
     // 第二次双击叫回已有窗口，不再弹 UAC：GUI 永远不提权。
-    if !fwcore::tray::claim_single_instance() {
+    // QA：FWMON_DEMO=1 时跳过单实例锁，让截图构建能和正在运行的正式实例并存。
+    let demo = std::env::var("FWMON_DEMO").ok().as_deref() == Some("1");
+    if !demo && !fwcore::tray::claim_single_instance() {
         eprintln!("天网哨兵已在运行，已唤回它的窗口");
         return Ok(());
     }
@@ -40,8 +42,10 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let mut app = Sentinel::new(cc);
-            // 托盘拿着 ctx：点菜单自己叫醒界面
-            app.attach_tray(fwcore::tray::start(cc.egui_ctx.clone()));
+            // 托盘拿着 ctx：点菜单自己叫醒界面。QA 截图不建托盘，避免和正式实例抢图标。
+            if !demo {
+                app.attach_tray(fwcore::tray::start(cc.egui_ctx.clone()));
+            }
             // 但托盘叫不醒「主窗口已经收起」时的浮窗：没有数据事件就没有重绘，
             // 浮窗会停在最后一帧——显示着几分钟前的数字，比不显示更误导。
             // 所以留一个 1Hz 心跳。代价是窗口全收起时每秒一次 208x88 的重绘。
@@ -65,7 +69,9 @@ fn main() -> eframe::Result {
         show_error_box(&msg);
     }
 
-    fwcore::tray::release_single_instance();
+    if !demo {
+        fwcore::tray::release_single_instance();
+    }
     result
 }
 
