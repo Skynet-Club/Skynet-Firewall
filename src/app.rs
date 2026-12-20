@@ -319,6 +319,8 @@ pub struct Sentinel {
     down_blink: Option<std::time::Instant>,
     /// 演示模式下波形滚动的下一个节拍：到点就推进一帧，模拟真实流量。
     demo_wave_at: Option<std::time::Instant>,
+    /// 演示模式下推灯的下一个节拍（1 秒一次，跟真实快照节奏一致）。
+    demo_blink_at: Option<std::time::Instant>,
     /// QA：把灯钉在某个亮度上（FWMON_QA_BLINK=0.3~1），静态截图才能核对灯长什么样。
     /// 0 = 正常行为，按真实数据闪。
     blink_fixed: f32,
@@ -502,6 +504,7 @@ impl Sentinel {
             up_blink: None,
             down_blink: None,
             demo_wave_at: None,
+            demo_blink_at: None,
             blink_fixed: std::env::var("FWMON_QA_BLINK")
                 .ok()
                 .and_then(|s| s.parse::<f32>().ok())
@@ -583,6 +586,7 @@ impl Sentinel {
             up_blink: None,
             down_blink: None,
             demo_wave_at: None,
+            demo_blink_at: None,
             // 测试里不读环境变量：同一份代码要跑出同样的行为
             blink_fixed: 0.0,
             conn_rings: std::collections::HashMap::new(),
@@ -935,11 +939,14 @@ impl Sentinel {
         self.pump(&ctx);
         self.expire_blink();
         self.try_reconnect();
-        // 演示模式没有真实快照推灯，就按脉冲节奏反复点亮两盏方向灯，
-        // 模拟 Demo 里网卡灯的 CSS 动画（否则灯永远是灭的）。
-        if self.helper.is_none() && self.snap.privileged && self.up_blink.is_none() {
-            self.up_blink = Some(std::time::Instant::now());
-            self.down_blink = Some(std::time::Instant::now());
+        // 演示模式没有真实快照，就按 1 秒节奏推一次灯，让灯跟着 demo 数据的
+        // 连接流量走（跟真实模式同一套 update_blink：有流量的方向才亮）。
+        if self.helper.is_none() && self.snap.privileged {
+            let now = std::time::Instant::now();
+            if self.demo_blink_at.is_none_or(|at| now >= at) {
+                self.demo_blink_at = Some(now + Duration::from_secs(1));
+                self.update_blink();
+            }
         }
         // 演示模式波形滚动：每 400ms 推一帧，模拟真实流量的走带（否则图是死的）。
         if self.helper.is_none() && self.snap.privileged {

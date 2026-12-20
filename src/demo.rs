@@ -85,10 +85,8 @@ fn conns_for(name: &str) -> Vec<Conn> {
             conn(&DC { proto: "tcp", local_port: 5353, peer: "224.0.0.251:5353", state: "MCAST", up_bps: 0.0, down_bps: 0.0 }),
             conn(&DC { proto: "udp", local_port: 5353, peer: "224.0.0.251:5353", state: "UNCONN", up_bps: 0.0, down_bps: 0.0 }),
         ],
-        "notepad.exe" => vec![
-            conn(&DC { proto: "tcp", local_port: 443, peer: "203.0.113.10:443", state: "ESTAB", up_bps: kb(1.2), down_bps: 80.0 }),
-            conn(&DC { proto: "tcp", local_port: 443, peer: "203.0.113.11:443", state: "CLOSE-WAIT", up_bps: 0.0, down_bps: 0.0 }),
-        ],
+        // notepad.exe 是被拦截示例：连接已切断，无连接、灯不亮。
+        "notepad.exe" => vec![],
         "Weixin.exe" => vec![
             conn(&DC { proto: "tcp", local_port: 14013, peer: "0.0.0.0:*", state: "LISTEN", up_bps: 0.0, down_bps: 0.0 }),
             conn(&DC { proto: "tcp", local_port: 54298, peer: "220.196.139.176:80", state: "ESTAB", up_bps: kb(1.2), down_bps: kb(2.4) }),
