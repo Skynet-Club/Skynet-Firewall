@@ -321,6 +321,8 @@ pub struct Sentinel {
     demo_wave_at: Option<std::time::Instant>,
     /// 演示模式下推灯的下一个节拍（1 秒一次，跟真实快照节奏一致）。
     demo_blink_at: Option<std::time::Instant>,
+    /// 演示模式下终端滚动的下一个节拍（900ms 一条，模拟 Demo 的 startTermSim）。
+    demo_term_at: Option<std::time::Instant>,
     /// QA：把灯钉在某个亮度上（FWMON_QA_BLINK=0.3~1），静态截图才能核对灯长什么样。
     /// 0 = 正常行为，按真实数据闪。
     blink_fixed: f32,
@@ -505,6 +507,7 @@ impl Sentinel {
             down_blink: None,
             demo_wave_at: None,
             demo_blink_at: None,
+            demo_term_at: None,
             blink_fixed: std::env::var("FWMON_QA_BLINK")
                 .ok()
                 .and_then(|s| s.parse::<f32>().ok())
@@ -587,6 +590,7 @@ impl Sentinel {
             down_blink: None,
             demo_wave_at: None,
             demo_blink_at: None,
+            demo_term_at: None,
             // 测试里不读环境变量：同一份代码要跑出同样的行为
             blink_fixed: 0.0,
             conn_rings: std::collections::HashMap::new(),
@@ -956,6 +960,15 @@ impl Sentinel {
                 self.demo_push_wave();
             }
         }
+        // 演示模式终端滚动：每 900ms 给选中应用加一条新连接（封顶 8 条），
+        // 模拟 Demo 的 startTermSim，有数据就一直滚、不停滞。
+        if self.helper.is_none() && self.snap.privileged {
+            let now = std::time::Instant::now();
+            if self.demo_term_at.is_none_or(|at| now >= at) {
+                self.demo_term_at = Some(now + Duration::from_millis(900));
+                self.demo_push_term();
+            }
+        }
         // QA：到点用 egui 自带截图存一帧再退出（比屏幕拷贝可靠，不怕被别的窗口挡住）。
         if let Some(path) = self.qa_shot_path.clone() {
             if self.qa_shot_requested {
@@ -1287,6 +1300,50 @@ impl Sentinel {
             push_point(w, up, down);
         }
         push_point(&mut self.total, sum_up, sum_down);
+    }
+
+    /// 演示模式：给选中应用追加一条「仿真连接」，模拟真实终端里新连接不断进来。
+    /// 封顶 8 条，旧的滚出去，跟 Demo 的 startTermSim 一致。
+    fn demo_push_term(&mut self) {
+        let Some(sel) = self.selected.clone() else { return };
+        let Some(app) = self.snap.apps.iter_mut().find(|a| a.key == sel) else { return };
+        if app.blocked {
+            return;
+        }
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0) as usize;
+        let ips = [
+            "203.0.113.24", "198.51.100.17", "142.250.72.14", "220.196.139.176",
+            "104.18.32.7", "151.101.1.69", "185.199.108.133", "23.215.0.136",
+        ];
+        let remote_ports = [443u16, 80, 8443, 5353, 14013];
+        let states = ["ESTAB", "ESTAB", "ESTAB", "SYN-SENT", "CLOSE-WAIT"];
+        let ip = ips[(t / 900) % ips.len()];
+        let remote_port = remote_ports[(t / 900) % remote_ports.len()];
+        let local_port = 49152 + ((t / 900) % 16000) as u16;
+        let state = states[(t / 900) % states.len()];
+        let up_biased = (t / 900) % 2 == 0;
+        let up = if up_biased { 1200.0 + (t % 9000) as f64 } else { 120.0 };
+        let down = if up_biased { 160.0 } else { 2200.0 + (t % 9000) as f64 };
+        app.conn_list.push(Conn {
+            proto: "tcp".to_string(),
+            local_addr: String::new(),
+            local_port,
+            peer: format!("{ip}:{remote_port}"),
+            state: state.to_string(),
+            listen: false,
+            up_bps: up,
+            down_bps: down,
+            sent: 0,
+            recv: 0,
+            domain: String::new(),
+        });
+        if app.conn_list.len() > 8 {
+            app.conn_list.remove(0);
+        }
+        app.conns = app.conn_list.len();
     }
 
     fn handle_keys(&mut self, ui: &mut Ui) {
@@ -2409,22 +2466,16 @@ impl Sentinel {
                     let name_text_w = (name_left + cols.name_w - name_x - 6.0).max(0.0);
                     cell_text(ui, name_x, y, name_text_w, &app.name, name_color, false, 12.0);
                     if !app.blocked {
-                        let mut ix = name_left + cols.name_w - 6.0;
-                        let icon = 20.0; // 行内图标边长：用户要求放大，图形语义要一眼看清
+                        // 收集所有行内状态徽标，从右往左画，多个之间用深灰「|」分隔。
+                        let mut badges: Vec<(RowGlyph, Color32)> = Vec::new();
                         let pu = self.priv_ui.get(&app.key).copied().unwrap_or_default();
                         if !pu.upload_allowed {
-                            let r = Rect::from_center_size(pos2(ix - icon / 2.0, y), vec2(icon, icon));
-                            paint_row_glyph(ui.painter(), r, RowGlyph::Upload, theme::WARN);
-                            ix -= icon + 2.0;
+                            badges.push((RowGlyph::Upload, theme::WARN));
                         } else if pu.upload_limit.is_some() {
-                            let r = Rect::from_center_size(pos2(ix - icon / 2.0, y), vec2(icon, icon));
-                            paint_row_glyph(ui.painter(), r, RowGlyph::Upload, Color32::from_rgb(0x7f, 0xb8, 0xc9));
-                            ix -= icon + 2.0;
+                            badges.push((RowGlyph::Upload, Color32::from_rgb(0x7f, 0xb8, 0xc9)));
                         }
                         if app.conns > 1 {
-                            let r = Rect::from_center_size(pos2(ix - icon / 2.0, y), vec2(icon, icon));
-                            paint_row_glyph(ui.painter(), r, RowGlyph::Link, Color32::from_rgb(0xd9, 0xb8, 0xf0));
-                            ix -= icon + 2.0;
+                            badges.push((RowGlyph::Link, Color32::from_rgb(0xd9, 0xb8, 0xf0)));
                         }
                         for s in &self.snap.sensors {
                             if s.app_name == app.name {
@@ -2442,9 +2493,24 @@ impl Sentinel {
                                         (RowGlyph::Accel, Color32::from_rgb(0x9f, 0xd6, 0xa9))
                                     }
                                 };
-                                let r = Rect::from_center_size(pos2(ix - icon / 2.0, y), vec2(icon, icon));
-                                paint_row_glyph(ui.painter(), r, glyph, c);
-                                ix -= icon + 2.0;
+                                badges.push((glyph, c));
+                            }
+                        }
+                        let mut ix = name_left + cols.name_w - 6.0;
+                        let icon = 20.0;
+                        let n = badges.len();
+                        for (i, (glyph, c)) in badges.iter().enumerate() {
+                            let r = Rect::from_center_size(pos2(ix - icon / 2.0, y), vec2(icon, icon));
+                            paint_row_glyph(ui.painter(), r, *glyph, *c);
+                            ix -= icon;
+                            if i < n - 1 {
+                                // 深灰竖分隔线
+                                ix -= 4.0;
+                                ui.painter().line_segment(
+                                    [pos2(ix + 1.0, y - 6.0), pos2(ix + 1.0, y + 6.0)],
+                                    Stroke::new(1.0, theme::SEP),
+                                );
+                                ix -= 6.0;
                             }
                         }
                     }

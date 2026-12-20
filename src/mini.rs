@@ -210,15 +210,28 @@ pub fn paint(ui: &mut Ui, rect: Rect, d: &MiniData, expand_hot: bool, pin_hot: b
         Stroke::new(1.0, mx::DIVIDER),
     );
     // 拦截数放第一行右端（Demo 的 .mini-blocked 在 mini-metrics 行右对齐）。
-    // 不能放第二行——那会跟「最忙应用 ↓速率」挤在同一右端重叠。
+    // 圆+斜杠图标（放大）+ 数值，两者垂直居中对齐。
     if d.blocked > 0 {
-        let text = format!("⊘{}", d.blocked);
-        let w = text_width(&text, 9.5);
+        let num = d.blocked.to_string();
+        let num_w = text_width(&num, 12.0);
+        let icon_s = 18.0; // 图标放大（Demo 是 11px，放大到 18px）
+        let gap = 4.0;
+        let total_w = icon_s + gap + num_w;
+        let x0 = rect.right() - total_w;
+        let cy = y1 + 8.0; // 第一行数值的垂直中心
+        let c = pos2(x0 + icon_s / 2.0, cy);
+        let r = icon_s * 0.42;
+        p.circle_stroke(c, r, Stroke::new(1.7, mx::ALERT));
+        let d = r * 0.68;
+        p.line_segment(
+            [pos2(c.x - d, c.y + d), pos2(c.x + d, c.y - d)],
+            Stroke::new(1.7, mx::ALERT),
+        );
         p.text(
-            pos2(rect.right() - w, y1 + 3.0),
-            Align2::LEFT_TOP,
-            &text,
-            FontId::monospace(9.5),
+            pos2(x0 + icon_s + gap, cy),
+            Align2::LEFT_CENTER,
+            &num,
+            FontId::monospace(12.0),
             mx::ALERT,
         );
     }
