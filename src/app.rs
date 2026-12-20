@@ -1023,19 +1023,23 @@ impl Sentinel {
         // 放在最后：这层拖拽把手要盖在内容之上才收得到边缘的按下
         self.resize_edges(ui);
         self.consent_modal(&ctx);
-        // 周期性重绘只服务「波形图表」的数据刷新：服务 500ms 推一帧，这里闲时
-        // 也按 500ms 醒一次接快照即可。GUI 本身的响应不靠这个——egui 在鼠标
-        // 移动/点击时本来就会立即重绘；再叠加「交互后 1.2s 内 20fps」把开关的
-        // 本地状态和服务端确认立刻刷出来，跟手不卡顿。
+        // C/S 架构：波形曲线与 terminal 滚动都是「数据驱动」——服务端 500ms 推快照，
+        // pump() 收到新快照就会 request_repaint()，闲时不需要周期重绘整个 GUI。
+        // 只有三类情况需要周期醒一次：
+        //   1) 网卡灯的脉冲衰减是连续动画，得按帧刷新（否则闪一下就没了）；
+        //   2) 交互后一小段，尽快刷出开关的服务端确认；
+        //   3) 演示模式没有真实快照，demo 波形/终端滚动靠定时器推进，需要一个兜底周期。
         let recently_interacted = self
             .interact_at
             .map_or(false, |at| at.elapsed() < Duration::from_millis(1200));
-        let ms = if self.up_blink.is_some() || self.down_blink.is_some() || recently_interacted {
-            50
-        } else {
-            500
-        };
-        ctx.request_repaint_after(Duration::from_millis(ms));
+        let blinking = self.up_blink.is_some() || self.down_blink.is_some();
+        let demo_mode = self.helper.is_none() && self.snap.privileged;
+        if blinking || recently_interacted {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else if demo_mode {
+            ctx.request_repaint_after(Duration::from_millis(400));
+        }
+        // 真实模式闲时：什么都不设，egui 只在鼠标/键盘输入或新快照到达时醒来。
     }
 
     fn pump(&mut self, ctx: &egui::Context) {
