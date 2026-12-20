@@ -3042,6 +3042,14 @@ impl Sentinel {
                                         .size(11.0)
                                         .color(MATRIX_DIM),
                                 );
+                            } else if demo_term {
+                                // 演示模式连接少（≤8 条）：留白放上面、行贴底，最新的在最下
+                                // （对齐 Demo 的 scrollTop=scrollHeight），新连接从底部往上冒。
+                                let pad = (TERM_BODY_H - shown.len() as f32 * CONN_ROW_H).max(0.0);
+                                ui.add_space(pad);
+                                for c in shown {
+                                    conn_row(ui, c);
+                                }
                             } else {
                                 // show_rows 只渲染可见范围：浏览器这种几百条连接的应用，
                                 // 全量绘制的开销是每帧几千次文字绘制，虚拟化后只剩几十次。
