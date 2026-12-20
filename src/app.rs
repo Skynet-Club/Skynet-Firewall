@@ -2975,13 +2975,17 @@ impl Sentinel {
                     )
                 };
                 // 排序由方向开关决定：两盏都亮按上下行合计，只亮一盏就按那一个方向。
-                let busy = |a: &&Conn, b: &&Conn| {
-                    let ka = conn_metric(a, self.conn_dirs);
-                    let kb = conn_metric(b, self.conn_dirs);
-                    kb.total_cmp(&ka)
-                };
-                tcp.sort_by(busy);
-                udp.sort_by(busy);
+                // 演示模式不重排：新连接按追加顺序留在底部，视图从下往上滚（新行在底部）。
+                let demo_term = self.helper.is_none() && self.snap.privileged;
+                if !demo_term {
+                    let busy = |a: &&Conn, b: &&Conn| {
+                        let ka = conn_metric(a, self.conn_dirs);
+                        let kb = conn_metric(b, self.conn_dirs);
+                        kb.total_cmp(&ka)
+                    };
+                    tcp.sort_by(busy);
+                    udp.sort_by(busy);
+                }
 
                 // 终端窗体：头部（TCP/UDP 开关 + 方向灯）和连接行包在同一块绿底里，
                 // 对齐 Demo 的 .terminal-panel（head 和 body 一起）。
