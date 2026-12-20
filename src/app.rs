@@ -3742,6 +3742,10 @@ fn traffic_chart(p: &egui::Painter, rect: Rect, up: &[f64], down: &[f64]) {
         .fold(1024.0_f64, |a, b| a.max(*b));
     let step = rect.width() / (WAVE_LEN - 1) as f32;
 
+    // 波形只占下部约 62%：顶部留给「全机流量 · 近 1 分钟」和 ↑/↓ 速率文字，
+    // 别让波形顶到容器顶部盖住文字（Demo 里波形 y 在 40..102，顶部是空的）。
+    let wave_h = rect.height() * 0.62;
+
     // Demo 的 polyline：上行 #8fb3dd 宽 1.4，下行 #9bc9a9 宽 1.2。
     for (vals, color, width) in [
         (up, Color32::from_rgb(0x8f, 0xb3, 0xdd), 1.4_f32),
@@ -3754,7 +3758,7 @@ fn traffic_chart(p: &egui::Painter, rect: Rect, up: &[f64], down: &[f64]) {
         let x0 = rect.right() - (n - 1) as f32 * step;
         let mut prev: Option<Pos2> = None;
         for (i, v) in vals.iter().enumerate() {
-            let h = ((v / max).clamp(0.0, 1.0) as f32) * rect.height();
+            let h = ((v / max).clamp(0.0, 1.0) as f32) * wave_h;
             let pt = pos2(x0 + i as f32 * step, rect.bottom() - h);
             if let Some(q) = prev {
                 p.line_segment([q, pt], Stroke::new(width, color));
