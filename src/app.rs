@@ -2452,7 +2452,6 @@ impl Sentinel {
                     name_x += app_icon(
                         ui,
                         self.app_icons.get(&app.exe).and_then(|t| t.as_ref()),
-                        &app.name,
                         name_x,
                         y,
                     ) + 4.0;
@@ -3532,7 +3531,7 @@ fn kind_badge(ui: &Ui, kind: AppKind, x: f32, y: f32) -> f32 {
 }
 
 /// 名字列里的应用图标：有真实进程图标就用纹理，没有就退回按名字配色的占位。
-fn app_icon(ui: &Ui, tex: Option<&egui::TextureHandle>, name: &str, x: f32, y: f32) -> f32 {
+fn app_icon(ui: &Ui, tex: Option<&egui::TextureHandle>, x: f32, y: f32) -> f32 {
     let r = Rect::from_center_size(pos2(x + 10.0, y), vec2(20.0, 20.0));
     let p = ui.painter();
     match tex {
@@ -3545,45 +3544,25 @@ fn app_icon(ui: &Ui, tex: Option<&egui::TextureHandle>, name: &str, x: f32, y: f
             );
         }
         None => {
-            let (bg, glyph, fg) = placeholder_icon(name);
-            p.rect_filled(r, CornerRadius::same(4), bg);
-            let size = if glyph.len() > 2 { 7.5 } else { 10.0 };
-            p.text(
-                r.center(),
-                Align2::CENTER_CENTER,
-                glyph,
-                FontId::proportional(size),
-                fg,
+            // 没提取到真实图标时，画一个中性的「应用窗口」图标（灰底 + 深色标题栏 + 浅色体），
+            // 不写字母——统一用系统标准图标风格，去掉「系/微/飞」这类文字占位。
+            p.rect_filled(r, CornerRadius::same(4), Color32::from_rgb(0x44, 0x50, 0x4a));
+            p.rect_filled(
+                Rect::from_min_size(r.min, vec2(r.width(), r.height() * 0.34)),
+                CornerRadius::same(4),
+                Color32::from_rgb(0x2f, 0x37, 0x33),
+            );
+            p.rect_filled(
+                Rect::from_min_size(
+                    pos2(r.left(), r.top() + r.height() * 0.5),
+                    vec2(r.width(), r.height() * 0.5),
+                ),
+                CornerRadius::same(1),
+                Color32::from_rgb(0xb8, 0xc7, 0xbd),
             );
         }
     }
     21.0
-}
-
-/// 占位图标的配色与字形（真实图标提取不到时用）。按常见进程名给一眼可辨的记号。
-fn placeholder_icon(name: &str) -> (Color32, &'static str, Color32) {
-    let lower = name.to_lowercase();
-    if lower.contains("chrome") {
-        (Color32::from_rgb(0x2b, 0x5a, 0x3a), "C", Color32::from_rgb(0xf3, 0xf5, 0xf2))
-    } else if lower.contains("weixin") || lower.contains("wechat") {
-        (Color32::from_rgb(0x07, 0xc1, 0x60), "微", Color32::WHITE)
-    } else if lower.contains("feishu") {
-        (Color32::from_rgb(0x33, 0x70, 0xff), "飞", Color32::WHITE)
-    } else if lower.contains("python") {
-        (Color32::from_rgb(0x2b, 0x3a, 0x55), "Py", Color32::from_rgb(0xff, 0xd4, 0x3b))
-    } else if lower.contains("tim") {
-        (Color32::from_rgb(0x12, 0xb7, 0xf5), "T", Color32::WHITE)
-    } else if lower.contains("wps") {
-        (Color32::from_rgb(0xd9, 0x4b, 0x3d), "W", Color32::WHITE)
-    } else if lower.contains("360") {
-        (Color32::from_rgb(0x2f, 0x9e, 0x44), "360", Color32::WHITE)
-    } else if lower.contains("spool") {
-        (Color32::from_rgb(0x4a, 0x43, 0x36), "印", Color32::from_rgb(0xf0, 0xe0, 0xb8))
-    } else if lower.contains("svchost") || lower.contains("system") || lower.contains("csrss") {
-        (Color32::from_rgb(0x3a, 0x46, 0x58), "系", Color32::from_rgb(0xdf, 0xe8, 0xf5))
-    } else {
-        (Color32::from_rgb(0x44, 0x50, 0x4a), "▣", Color32::from_rgb(0xd7, 0xe2, 0xd8))
-    }
 }
 
 fn cell_text(ui: &Ui, x: f32, y: f32, w: f32, text: &str, color: Color32, right: bool, size: f32) {
