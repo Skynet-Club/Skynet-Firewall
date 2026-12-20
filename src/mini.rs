@@ -175,7 +175,7 @@ pub fn paint(
     // 所以「200B」变成「1.8M」时整组会往右窜——两秒就跳一次，读不下去。
     // 数字本身是左对齐（跟着箭头长），最多 6 个字符（如 999.9K），不会越过竖线。
     let t = ui.input(|i| i.time);
-    // LOGO + 呼吸点 + SENTINEL（Demo 的 .mini-brand）
+    // LOGO + SENTINEL（火柴盒不需要呼吸灯）
     if let Some(tex) = logo {
         p.image(
             tex.id(),
@@ -184,11 +184,8 @@ pub fn paint(
             Color32::WHITE,
         );
     }
-    let pulse = (t * 1.8).fract();
-    let dot_r = (2.0 + 1.2 * (1.0 - (2.0 * pulse - 1.0).abs())) as f32;
-    p.circle_filled(pos2(rect.left() + 20.0, rect.top() + 8.0), dot_r, mx::PRIMARY);
     p.text(
-        pos2(rect.left() + 24.0, rect.top() + 2.0),
+        pos2(rect.left() + 16.0, rect.top() + 2.0),
         Align2::LEFT_TOP,
         "SENTINEL",
         FontId::monospace(9.0),
