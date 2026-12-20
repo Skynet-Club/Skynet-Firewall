@@ -527,8 +527,8 @@ impl Sentinel {
                     wave.down = vec![0.0; wave.up.len()];
                 }
             }
-            // Demo 默认选中被拦截的「某输入法云组件.exe」，跟 HTML 的 selectedId:'ime' 一致。
-            if let Some(ime) = snap.apps.iter().find(|a| a.name == "某输入法云组件.exe") {
+            // Demo 默认选中被拦截的 notepad.exe，跟 HTML 的 selectedId:'ime'（被拦截示例）一致。
+            if let Some(ime) = snap.apps.iter().find(|a| a.name == "notepad.exe") {
                 this.selected = Some(ime.key.clone());
                 this.user_picked = true;
             }
@@ -2907,34 +2907,32 @@ impl Sentinel {
                         ConnTab::Udp => "  没有 udp 连接",
                     };
 
-                    // 连接行填满头部以下的剩余高度，而不是写死行数再在底部留一大块空白。
-                    // UDP 没有数据时也占满整宽，不能缩成一行文字的宽度。
+                    // 连接行填满固定 148px 的 body（绿底由外层 terminal_frame 提供）。
+                    // 用 allocate_ui 卡死这块区域，别让 set_min/max_height 和 ScrollArea 打架。
                     let full_w = ui.available_width();
-                    ui.set_min_width(full_w);
-                    ui.set_min_height(TERM_BODY_H);
-                    ui.set_max_height(TERM_BODY_H);
-                    if shown.is_empty() {
-                        ui.label(
-                            RichText::new(empty_hint)
-                                .monospace()
-                                .size(10.5)
-                                .color(MATRIX_DIM),
-                        );
-                    } else {
-                        // show_rows 只渲染可见范围：浏览器这种几百条连接的应用，
-                        // 全量绘制的开销是每帧几千次文字绘制，虚拟化后只剩几十次。
-                        egui::ScrollArea::vertical()
-                            .id_salt("connterm")
-                            .auto_shrink([false, false])
-                            .max_height(TERM_BODY_H)
-                            .show_rows(ui, CONN_ROW_H, shown.len(), |ui, range| {
-                                for i in range {
-                                    if let Some(c) = shown.get(i) {
-                                        conn_row(ui, c);
+                    ui.allocate_ui(vec2(full_w, TERM_BODY_H), |ui| {
+                        if shown.is_empty() {
+                            ui.label(
+                                RichText::new(empty_hint)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(MATRIX_DIM),
+                            );
+                        } else {
+                            // show_rows 只渲染可见范围：浏览器这种几百条连接的应用，
+                            // 全量绘制的开销是每帧几千次文字绘制，虚拟化后只剩几十次。
+                            egui::ScrollArea::vertical()
+                                .id_salt("connterm")
+                                .auto_shrink([false, false])
+                                .show_rows(ui, CONN_ROW_H, shown.len(), |ui, range| {
+                                    for i in range {
+                                        if let Some(c) = shown.get(i) {
+                                            conn_row(ui, c);
+                                        }
                                     }
-                                }
-                            });
-                    }
+                                });
+                        }
+                    });
                 });
                 if let Some(t) = new_tab {
                     self.conn_tab = t;
