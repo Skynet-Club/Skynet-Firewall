@@ -3050,6 +3050,7 @@ impl Sentinel {
                                 egui::ScrollArea::vertical()
                                     .id_salt("connterm")
                                     .auto_shrink([false, false])
+                                    .stick_to_bottom(true)
                                     .show_rows(ui, CONN_ROW_H, shown.len(), |ui, range| {
                                         for i in range {
                                             if let Some(c) = shown.get(i) {

@@ -11,7 +11,7 @@
 //!
 //! 这里只负责画。数据由主界面按帧算好交进来，切换动作也由主界面执行。
 
-use egui::{pos2, vec2, Align2, FontId, Painter, Rect, Stroke, Ui};
+use egui::{pos2, vec2, Align2, Color32, FontId, Painter, Rect, Stroke, Ui};
 
 /// 火柴盒尺寸（逻辑像素）。窗口缩到的大小时刻用它。
 pub const W: f32 = 272.0;
@@ -157,6 +157,42 @@ pub fn paint_expand(p: &Painter, rect: Rect, color: egui::Color32) {
     }
 }
 
+/// 火柴盒左上角的天网 LOGO：三角棱柱（顶面亮绿 + 内面暗绿 + 外框），
+/// 跟 Demo 的 .mini-logo SVG 同构。
+fn paint_logo(p: &Painter, rect: Rect) {
+    let m = |x: f32, y: f32| {
+        pos2(
+            rect.left() + x / 32.0 * rect.width(),
+            rect.top() + y / 32.0 * rect.height(),
+        )
+    };
+    // 外框六边形（深绿）
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            m(16.0, 2.0),
+            m(29.0, 9.0),
+            m(29.0, 23.0),
+            m(16.0, 30.0),
+            m(3.0, 23.0),
+            m(3.0, 9.0),
+        ],
+        Color32::from_rgb(0x5e, 0xae, 0x3a),
+        Stroke::NONE,
+    ));
+    // 内面（暗绿）
+    p.add(egui::Shape::convex_polygon(
+        vec![m(16.0, 12.0), m(29.0, 12.0), m(16.0, 19.0), m(3.0, 12.0)],
+        Color32::from_rgb(0x2c, 0x5a, 0x1d),
+        Stroke::NONE,
+    ));
+    // 顶面（亮绿）
+    p.add(egui::Shape::convex_polygon(
+        vec![m(16.0, 2.0), m(29.0, 9.0), m(16.0, 16.0), m(3.0, 9.0)],
+        Color32::from_rgb(0x84, 0xcf, 0x4d),
+        Stroke::NONE,
+    ));
+}
+
 /// 画火柴盒内容。`rect` 是内容区（已扣掉外边距）。
 pub fn paint(ui: &mut Ui, rect: Rect, d: &MiniData, expand_hot: bool, pin_hot: bool, pinned: bool) {
     let p = ui.painter();
@@ -166,14 +202,19 @@ pub fn paint(ui: &mut Ui, rect: Rect, d: &MiniData, expand_hot: bool, pin_hot: b
     // 两组的起点**各自写死**，中间一条竖线分开。原来第二组的 x 是跟着第一组的宽度累加出来的，
     // 所以「200B」变成「1.8M」时整组会往右窜——两秒就跳一次，读不下去。
     // 数字本身是左对齐（跟着箭头长），最多 6 个字符（如 999.9K），不会越过竖线。
+    let t = ui.input(|i| i.time);
+    // LOGO + 呼吸点 + SENTINEL（Demo 的 .mini-brand）
+    paint_logo(p, Rect::from_min_size(pos2(rect.left(), rect.top() + 1.0), vec2(14.0, 14.0)));
+    let pulse = (t * 1.8).fract();
+    let dot_r = (2.0 + 1.2 * (1.0 - (2.0 * pulse - 1.0).abs())) as f32;
+    p.circle_filled(pos2(rect.left() + 20.0, rect.top() + 8.0), dot_r, mx::PRIMARY);
     p.text(
-        pos2(rect.left(), rect.top() + 2.0),
+        pos2(rect.left() + 24.0, rect.top() + 2.0),
         Align2::LEFT_TOP,
-        "● SENTINEL",
+        "SENTINEL",
         FontId::monospace(9.0),
         mx::SECONDARY,
     );
-    let t = ui.input(|i| i.time);
     let up_lit = (t * 1.9).fract() < 0.62;
     let down_lit = (t * 1.45 + 0.3).fract() < 0.62;
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
@@ -214,7 +255,7 @@ pub fn paint(ui: &mut Ui, rect: Rect, d: &MiniData, expand_hot: bool, pin_hot: b
     if d.blocked > 0 {
         let num = d.blocked.to_string();
         let num_w = text_width(&num, 12.0);
-        let icon_s = 18.0; // 图标放大（Demo 是 11px，放大到 18px）
+        let icon_s = 12.0; // 圆+斜杠图标（Demo 11px，放大后再缩小 35% ≈ 12px）
         let gap = 4.0;
         let total_w = icon_s + gap + num_w;
         let x0 = rect.right() - total_w;
