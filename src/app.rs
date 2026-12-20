@@ -2372,61 +2372,41 @@ impl Sentinel {
                     cell_text(ui, name_x, y, name_text_w, &app.name, name_color, false, 12.0);
                     if !app.blocked {
                         let mut ix = name_left + cols.name_w - 6.0;
-                        let p = ui.painter();
+                        let icon = 12.0; // 行内图标边长，对齐 Demo 的 .sensor-glyph svg（13px 略收 1px）
                         let pu = self.priv_ui.get(&app.key).copied().unwrap_or_default();
                         if !pu.upload_allowed {
-                            p.text(
-                                pos2(ix, y),
-                                Align2::RIGHT_CENTER,
-                                "↑",
-                                FontId::proportional(10.5),
-                                theme::WARN,
-                            );
-                            ix -= 11.0;
+                            let r = Rect::from_center_size(pos2(ix - icon / 2.0, y), vec2(icon, icon));
+                            paint_row_glyph(ui.painter(), r, RowGlyph::Upload, theme::WARN);
+                            ix -= icon + 2.0;
                         } else if pu.upload_limit.is_some() {
-                            p.text(
-                                pos2(ix, y),
-                                Align2::RIGHT_CENTER,
-                                "↑",
-                                FontId::proportional(10.5),
-                                Color32::from_rgb(0x7f, 0xb8, 0xc9),
-                            );
-                            ix -= 11.0;
+                            let r = Rect::from_center_size(pos2(ix - icon / 2.0, y), vec2(icon, icon));
+                            paint_row_glyph(ui.painter(), r, RowGlyph::Upload, Color32::from_rgb(0x7f, 0xb8, 0xc9));
+                            ix -= icon + 2.0;
                         }
                         if app.conns > 1 {
-                            p.text(
-                                pos2(ix, y),
-                                Align2::RIGHT_CENTER,
-                                "链",
-                                FontId::proportional(9.5),
-                                Color32::from_rgb(0xd9, 0xb8, 0xf0),
-                            );
-                            ix -= 12.0;
+                            let r = Rect::from_center_size(pos2(ix - icon / 2.0, y), vec2(icon, icon));
+                            paint_row_glyph(ui.painter(), r, RowGlyph::Link, Color32::from_rgb(0xd9, 0xb8, 0xf0));
+                            ix -= icon + 2.0;
                         }
                         for s in &self.snap.sensors {
                             if s.app_name == app.name {
-                                let (g, c) = match s.kind {
+                                let (glyph, c) = match s.kind {
                                     crate::model::SensorKind::Microphone => {
-                                        ("麦", Color32::from_rgb(0xe0, 0xa9, 0x4a))
+                                        (RowGlyph::Mic, Color32::from_rgb(0xe0, 0xa9, 0x4a))
                                     }
                                     crate::model::SensorKind::Camera => {
-                                        ("摄", Color32::from_rgb(0xe4, 0x8b, 0x8b))
+                                        (RowGlyph::Camera, Color32::from_rgb(0xe4, 0x8b, 0x8b))
                                     }
                                     crate::model::SensorKind::Location => {
-                                        ("位", Color32::from_rgb(0x7f, 0xb2, 0xe5))
+                                        (RowGlyph::Location, Color32::from_rgb(0x7f, 0xb2, 0xe5))
                                     }
                                     crate::model::SensorKind::Accelerometer => {
-                                        ("加", Color32::from_rgb(0x9f, 0xd6, 0xa9))
+                                        (RowGlyph::Accel, Color32::from_rgb(0x9f, 0xd6, 0xa9))
                                     }
                                 };
-                                p.text(
-                                    pos2(ix, y),
-                                    Align2::RIGHT_CENTER,
-                                    g,
-                                    FontId::proportional(9.5),
-                                    c,
-                                );
-                                ix -= 12.0;
+                                let r = Rect::from_center_size(pos2(ix - icon / 2.0, y), vec2(icon, icon));
+                                paint_row_glyph(ui.painter(), r, glyph, c);
+                                ix -= icon + 2.0;
                             }
                         }
                     }
@@ -3740,6 +3720,88 @@ fn arc_points(center: Pos2, radius: f32, start_deg: f32, end_deg: f32, steps: us
             pos2(center.x + radius * a.cos(), center.y + radius * a.sin())
         })
         .collect()
+}
+
+/// 行内状态徽标的类型：上行限速 / 后台长连接 / 四类传感器。
+/// 全部按 Demo 的 stroke 型 SVG（24×24 viewBox）逐笔描出来，不再用「↑ / 链 / 麦摄位加」文字。
+#[derive(Clone, Copy)]
+enum RowGlyph {
+    Upload,
+    Link,
+    Mic,
+    Camera,
+    Location,
+    Accel,
+}
+
+/// 在 `rect` 里画一枚行内状态图标。坐标按 Demo 的 24×24 viewBox 等比缩放。
+fn paint_row_glyph(p: &egui::Painter, rect: Rect, glyph: RowGlyph, color: Color32) {
+    let m = |x: f32, y: f32| {
+        pos2(
+            rect.left() + x / 24.0 * rect.width(),
+            rect.top() + y / 24.0 * rect.height(),
+        )
+    };
+    let stroke = Stroke::new(1.5, color);
+    match glyph {
+        RowGlyph::Upload => {
+            // ↑：竖线 + 箭头两撇 + 底部横线（Demo 的 UP_SVG）
+            p.line_segment([m(12.0, 19.0), m(12.0, 5.0)], stroke);
+            p.add(egui::Shape::line(vec![m(6.5, 10.5), m(12.0, 5.0), m(17.5, 10.5)], stroke));
+            p.line_segment([m(6.0, 21.0), m(18.0, 21.0)], Stroke::new(1.0, color.gamma_multiply(0.55)));
+        }
+        RowGlyph::Link => {
+            // 链：两段相交的圆角链环（Demo 的 LINK_SVG 简化成两条弧）
+            let r = rect.width() * 4.0 / 24.0;
+            p.circle_stroke(m(9.0, 9.0), r, stroke);
+            p.circle_stroke(m(15.0, 15.0), r, stroke);
+        }
+        RowGlyph::Mic => {
+            // 麦克风：胶囊 + 上弧 + 柄 + 底座
+            p.rect_stroke(
+                Rect::from_min_max(m(9.0, 3.0), m(15.0, 15.0)),
+                CornerRadius::same(2),
+                stroke,
+                StrokeKind::Inside,
+            );
+            let center = m(12.0, 11.0);
+            let radius = rect.width() * 7.0 / 24.0;
+            p.add(egui::Shape::line(arc_points(center, radius, 0.0, 180.0, 20), stroke));
+            p.line_segment([m(12.0, 18.0), m(12.0, 21.0)], stroke);
+            p.line_segment([m(8.0, 21.0), m(16.0, 21.0)], stroke);
+        }
+        RowGlyph::Camera => {
+            // 摄像头：机身 + 右侧取景器折角
+            p.rect_stroke(
+                Rect::from_min_max(m(3.0, 6.0), m(16.0, 18.0)),
+                CornerRadius::same(1),
+                stroke,
+                StrokeKind::Inside,
+            );
+            p.add(egui::Shape::line(
+                vec![m(16.0, 10.0), m(21.0, 7.0), m(21.0, 17.0), m(16.0, 14.0)],
+                stroke,
+            ));
+        }
+        RowGlyph::Location => {
+            // 定位：水滴（圆 + 两条到尖点的切线）+ 中心小圆
+            let center = m(12.0, 9.0);
+            let radius = rect.width() * 7.0 / 24.0;
+            p.circle_stroke(center, radius, stroke);
+            p.line_segment([m(12.0, 21.0), m(5.0, 9.0)], stroke);
+            p.line_segment([m(12.0, 21.0), m(19.0, 9.0)], stroke);
+            p.circle_stroke(center, rect.width() * 2.4 / 24.0, stroke);
+        }
+        RowGlyph::Accel => {
+            // 加速度：坐标轴 + 折线
+            p.line_segment([m(4.0, 18.0), m(4.0, 6.0)], stroke);
+            p.line_segment([m(4.0, 18.0), m(20.0, 18.0)], stroke);
+            p.add(egui::Shape::line(
+                vec![m(7.0, 14.0), m(10.0, 10.0), m(13.0, 13.0), m(18.0, 7.0)],
+                stroke,
+            ));
+        }
+    }
 }
 
 /// 画一个动作图标。线宽 1.5、端点圆头（`Shape::line` 自带），与窗口按钮同一支笔。

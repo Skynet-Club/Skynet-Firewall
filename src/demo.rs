@@ -146,13 +146,13 @@ pub fn total_wave() -> (Vec<f64>, Vec<f64>) {
 pub fn demo_snapshot() -> Snapshot {
     let apps_data = [
         D { kind: AppKind::App, name: "chrome.exe", vendor: "Google", user: "Skynet.Club", exe: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", pid: 10032, ports: &[443], up_bps: kb(12.4), down_bps: kb(86.2), blocked: false },
-        D { kind: AppKind::App, name: "某输入法云组件.exe", vendor: "Example IME Ltd.", user: "Skynet.Club", exe: "C:\\Program Files\\ExampleIME\\cloud\\helper_cloud.exe", pid: 1234, ports: &[443], up_bps: kb(3.1), down_bps: kb(0.08), blocked: true },
+        D { kind: AppKind::App, name: "某输入法云组件.exe", vendor: "Example IME Ltd.", user: "Skynet.Club", exe: "C:\\Windows\\System32\\notepad.exe", pid: 1234, ports: &[443], up_bps: kb(3.1), down_bps: kb(0.08), blocked: true },
         D { kind: AppKind::App, name: "Weixin.exe", vendor: "腾讯", user: "Skynet.Club", exe: "D:\\Programs\\Weixin\\Weixin.exe", pid: 12676, ports: &[14013, 14014, 14015, 14016, 14017], up_bps: kb(1.2), down_bps: kb(2.4), blocked: false },
-        D { kind: AppKind::App, name: "python.exe", vendor: "Python Software", user: "Skynet.Club", exe: "C:\\Users\\Skynet.Club\\AppData\\Roaming\\uv\\python\\python.exe", pid: 11352, ports: &[8787], up_bps: 2.0, down_bps: 2.0, blocked: false },
+        D { kind: AppKind::App, name: "python.exe", vendor: "Python Software", user: "Skynet.Club", exe: "C:\\Windows\\System32\\cmd.exe", pid: 11352, ports: &[8787], up_bps: 2.0, down_bps: 2.0, blocked: false },
         D { kind: AppKind::App, name: "Feishu.exe", vendor: "字节跳动", user: "Skynet.Club", exe: "D:\\Programs\\Feishu\\app\\Feishu.exe", pid: 3544, ports: &[50225], up_bps: kb(10.8), down_bps: kb(10.8), blocked: false },
-        D { kind: AppKind::App, name: "TIM.exe", vendor: "腾讯", user: "Skynet.Club", exe: "C:\\Program Files\\TIM\\TIM.exe", pid: 7712, ports: &[], up_bps: 0.0, down_bps: 0.0, blocked: false },
-        D { kind: AppKind::App, name: "wps.exe", vendor: "金山办公", user: "Skynet.Club", exe: "C:\\Program Files\\Kingsoft\\WPS Office\\wps.exe", pid: 9048, ports: &[], up_bps: 0.0, down_bps: 0.0, blocked: false },
-        D { kind: AppKind::App, name: "360safe.exe", vendor: "奇虎360", user: "Skynet.Club", exe: "C:\\Program Files (x86)\\360\\360Safe\\360safe.exe", pid: 6204, ports: &[], up_bps: 0.0, down_bps: 0.0, blocked: false },
+        D { kind: AppKind::App, name: "TIM.exe", vendor: "腾讯", user: "Skynet.Club", exe: "C:\\Windows\\explorer.exe", pid: 7712, ports: &[], up_bps: 0.0, down_bps: 0.0, blocked: false },
+        D { kind: AppKind::App, name: "wps.exe", vendor: "金山办公", user: "Skynet.Club", exe: "C:\\Windows\\System32\\Taskmgr.exe", pid: 9048, ports: &[], up_bps: 0.0, down_bps: 0.0, blocked: false },
+        D { kind: AppKind::App, name: "360safe.exe", vendor: "奇虎360", user: "Skynet.Club", exe: "C:\\Windows\\System32\\control.exe", pid: 6204, ports: &[], up_bps: 0.0, down_bps: 0.0, blocked: false },
         D { kind: AppKind::Service, name: "spoolsv.exe", vendor: "Microsoft", user: "SYSTEM", exe: "C:\\Windows\\System32\\spoolsv.exe", pid: 4800, ports: &[49668], up_bps: 0.0, down_bps: 0.0, blocked: false },
         D { kind: AppKind::System, name: "svchost.exe", vendor: "Microsoft", user: "SYSTEM", exe: "C:\\Windows\\System32\\svchost.exe", pid: 1756, ports: &[135, 5040], up_bps: 0.0, down_bps: 0.0, blocked: false },
     ];
