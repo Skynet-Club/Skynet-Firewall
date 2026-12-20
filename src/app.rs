@@ -3390,10 +3390,10 @@ fn extract_exe_icon(exe: &str) -> Option<egui::ColorImage> {
             rgba[dst] = color[src + 2]; // R
             rgba[dst + 1] = color[src + 1]; // G
             rgba[dst + 2] = color[src]; // B
-            // 遮罩 GetDIBits 在部分图标上会拿到全 0（图标就全透明）。
-            // 退回「黑 = 透明」启发式兜底：非黑像素一律不透明，保证图标可见。
-            let is_black = color[src] == 0 && color[src + 1] == 0 && color[src + 2] == 0;
-            rgba[dst + 3] = if bit != 0 || !is_black { 255 } else { 0 };
+            // AND 掩码约定（Windows ICO）：0 = 不透明，1 = 透明。
+            // 之前取反了，导致图标要么全透明、要么靠「黑=透明」兜底而失真；
+            // 这里按标准约定直接用掩码位，跟任务管理器提取出的图标一致。
+            rgba[dst + 3] = if bit == 0 { 255 } else { 0 };
         }
     }
     Some(egui::ColorImage::from_rgba_unmultiplied(
