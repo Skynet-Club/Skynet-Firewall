@@ -3352,25 +3352,6 @@ fn extract_exe_icon(exe: &str) -> Option<egui::ColorImage> {
         );
     }
 
-    // 遮罩位图：1bpp，行按 DWORD 对齐。1 = 不透明。
-    let mut bih_m = bih;
-    bih_m.biBitCount = 1;
-    let mut bi_m = bi;
-    bi_m.bmiHeader = bih_m;
-    let mask_stride = ((w + 31) / 32 * 4) as usize;
-    let mut mask = vec![0u8; mask_stride * h as usize];
-    unsafe {
-        GetDIBits(
-            hdc,
-            info.hbmMask,
-            0,
-            h as u32,
-            Some(mask.as_mut_ptr() as *mut core::ffi::c_void),
-            &mut bi_m,
-            DIB_RGB_COLORS,
-        );
-    }
-
     unsafe {
         let _ = DeleteDC(hdc);
         let _ = DeleteObject(info.hbmColor.into());
@@ -3378,20 +3359,20 @@ fn extract_exe_icon(exe: &str) -> Option<egui::ColorImage> {
         let _ = DestroyIcon(hicon);
     }
 
-    // BGRA → RGBA，alpha 取自遮罩。
+    // BGRA → RGBA，alpha 用「黑色=透明」启发式。
     let mut rgba = vec![0u8; (w * h * 4) as usize];
     for y in 0..h as usize {
         for x in 0..w as usize {
             let src = (y * w as usize + x) * 4;
-            let bit = (mask[y * mask_stride + x / 8] >> (7 - (x % 8))) & 1;
             let dst = (y * w as usize + x) * 4;
             rgba[dst] = color[src + 2]; // R
             rgba[dst + 1] = color[src + 1]; // G
             rgba[dst + 2] = color[src]; // B
-            // AND 掩码约定（Windows ICO）：0 = 不透明，1 = 透明。
-            // 之前取反了，导致图标要么全透明、要么靠「黑=透明」兜底而失真；
-            // 这里按标准约定直接用掩码位，跟任务管理器提取出的图标一致。
-            rgba[dst + 3] = if bit == 0 { 255 } else { 0 };
+            // alpha 用「黑色 = 透明」的启发式：图标不透明区域基本非黑、透明区域基本是黑。
+            // 单色 AND 掩码的 GetDIBits 在部分 exe 上拿到全 0，会导致整个图标不透明、露出黑底；
+            // 直接按颜色判最稳，不会出现黑底。
+            let is_black = color[src] == 0 && color[src + 1] == 0 && color[src + 2] == 0;
+            rgba[dst + 3] = if is_black { 0 } else { 255 };
         }
     }
     Some(egui::ColorImage::from_rgba_unmultiplied(
@@ -3528,37 +3509,16 @@ fn kind_badge(ui: &Ui, kind: AppKind, x: f32, y: f32) -> f32 {
     w
 }
 
-/// 名字列里的应用图标：有真实进程图标就用纹理，没有就退回按名字配色的占位。
+/// 名字列里的应用图标：有真实进程图标就用纹理，没有就空着（不强加占位图标）。
 fn app_icon(ui: &Ui, tex: Option<&egui::TextureHandle>, x: f32, y: f32) -> f32 {
     let r = Rect::from_center_size(pos2(x + 10.0, y), vec2(20.0, 20.0));
-    let p = ui.painter();
-    match tex {
-        Some(t) => {
-            p.image(
-                t.id(),
-                r,
-                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
-        }
-        None => {
-            // 没提取到真实图标时，画一个中性的「应用窗口」图标（灰底 + 深色标题栏 + 浅色体），
-            // 不写字母——统一用系统标准图标风格，去掉「系/微/飞」这类文字占位。
-            p.rect_filled(r, CornerRadius::same(4), Color32::from_rgb(0x44, 0x50, 0x4a));
-            p.rect_filled(
-                Rect::from_min_size(r.min, vec2(r.width(), r.height() * 0.34)),
-                CornerRadius::same(4),
-                Color32::from_rgb(0x2f, 0x37, 0x33),
-            );
-            p.rect_filled(
-                Rect::from_min_size(
-                    pos2(r.left(), r.top() + r.height() * 0.5),
-                    vec2(r.width(), r.height() * 0.5),
-                ),
-                CornerRadius::same(1),
-                Color32::from_rgb(0xb8, 0xc7, 0xbd),
-            );
-        }
+    if let Some(t) = tex {
+        ui.painter().image(
+            t.id(),
+            r,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
     }
     21.0
 }
