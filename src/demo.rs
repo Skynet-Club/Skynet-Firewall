@@ -85,7 +85,7 @@ fn conns_for(name: &str) -> Vec<Conn> {
             conn(&DC { proto: "tcp", local_port: 5353, peer: "224.0.0.251:5353", state: "MCAST", up_bps: 0.0, down_bps: 0.0 }),
             conn(&DC { proto: "udp", local_port: 5353, peer: "224.0.0.251:5353", state: "UNCONN", up_bps: 0.0, down_bps: 0.0 }),
         ],
-        "某输入法云组件.exe" => vec![
+        "notepad.exe" => vec![
             conn(&DC { proto: "tcp", local_port: 443, peer: "203.0.113.10:443", state: "ESTAB", up_bps: kb(1.2), down_bps: 80.0 }),
             conn(&DC { proto: "tcp", local_port: 443, peer: "203.0.113.11:443", state: "CLOSE-WAIT", up_bps: 0.0, down_bps: 0.0 }),
         ],
@@ -93,7 +93,7 @@ fn conns_for(name: &str) -> Vec<Conn> {
             conn(&DC { proto: "tcp", local_port: 14013, peer: "0.0.0.0:*", state: "LISTEN", up_bps: 0.0, down_bps: 0.0 }),
             conn(&DC { proto: "tcp", local_port: 54298, peer: "220.196.139.176:80", state: "ESTAB", up_bps: kb(1.2), down_bps: kb(2.4) }),
         ],
-        "python.exe" => vec![
+        "cmd.exe" => vec![
             conn(&DC { proto: "tcp", local_port: 8787, peer: "127.0.0.1:8787", state: "LISTEN", up_bps: 0.0, down_bps: 0.0 }),
             conn(&DC { proto: "tcp", local_port: 54559, peer: "140.207.56.23:443", state: "ESTAB", up_bps: 2.0, down_bps: 2.0 }),
         ],
@@ -118,13 +118,13 @@ fn conns_for(name: &str) -> Vec<Conn> {
 pub fn app_wave(name: &str) -> Option<Vec<f64>> {
     let wave: &[f64] = match name {
         "chrome.exe" => &[10.0, 18.0, 14.0, 26.0, 20.0, 34.0, 42.0, 31.0, 22.0, 36.0, 48.0, 35.0, 28.0, 40.0, 30.0, 22.0],
-        "某输入法云组件.exe" => &[12.0, 15.0, 18.0, 17.0, 14.0, 19.0, 22.0, 21.0, 17.0, 16.0, 20.0, 17.0, 15.0, 14.0, 16.0, 12.0],
+        "notepad.exe" => &[12.0, 15.0, 18.0, 17.0, 14.0, 19.0, 22.0, 21.0, 17.0, 16.0, 20.0, 17.0, 15.0, 14.0, 16.0, 12.0],
         "Weixin.exe" => &[18.0, 20.0, 28.0, 30.0, 34.0, 29.0, 24.0, 30.0, 38.0, 35.0, 30.0, 26.0, 28.0, 32.0, 30.0, 26.0],
-        "python.exe" => &[0.0, 0.0, 4.0, 2.0, 0.0, 0.0, 6.0, 3.0, 0.0, 0.0, 2.0, 4.0, 0.0, 0.0, 2.0, 0.0],
+        "cmd.exe" => &[0.0, 0.0, 4.0, 2.0, 0.0, 0.0, 6.0, 3.0, 0.0, 0.0, 2.0, 4.0, 0.0, 0.0, 2.0, 0.0],
         "Feishu.exe" => &[20.0, 22.0, 30.0, 34.0, 29.0, 32.0, 40.0, 36.0, 30.0, 28.0, 34.0, 31.0, 25.0, 28.0, 31.0, 29.0],
-        "TIM.exe" => &[0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        "wps.exe" => &[0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        "360safe.exe" => &[0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "explorer.exe" => &[0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "Taskmgr.exe" => &[0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "control.exe" => &[0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         "spoolsv.exe" => &[0.0; 16],
         "svchost.exe" => &[2.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
         _ => return None,
@@ -146,13 +146,13 @@ pub fn total_wave() -> (Vec<f64>, Vec<f64>) {
 pub fn demo_snapshot() -> Snapshot {
     let apps_data = [
         D { kind: AppKind::App, name: "chrome.exe", vendor: "Google", user: "Skynet.Club", exe: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", pid: 10032, ports: &[443], up_bps: kb(12.4), down_bps: kb(86.2), blocked: false },
-        D { kind: AppKind::App, name: "某输入法云组件.exe", vendor: "Example IME Ltd.", user: "Skynet.Club", exe: "C:\\Windows\\System32\\notepad.exe", pid: 1234, ports: &[443], up_bps: kb(3.1), down_bps: kb(0.08), blocked: true },
+        D { kind: AppKind::App, name: "notepad.exe", vendor: "Microsoft", user: "Skynet.Club", exe: "C:\\Windows\\System32\\notepad.exe", pid: 1234, ports: &[443], up_bps: kb(3.1), down_bps: kb(0.08), blocked: true },
         D { kind: AppKind::App, name: "Weixin.exe", vendor: "腾讯", user: "Skynet.Club", exe: "D:\\Programs\\Weixin\\Weixin.exe", pid: 12676, ports: &[14013, 14014, 14015, 14016, 14017], up_bps: kb(1.2), down_bps: kb(2.4), blocked: false },
-        D { kind: AppKind::App, name: "python.exe", vendor: "Python Software", user: "Skynet.Club", exe: "C:\\Windows\\System32\\cmd.exe", pid: 11352, ports: &[8787], up_bps: 2.0, down_bps: 2.0, blocked: false },
+        D { kind: AppKind::App, name: "cmd.exe", vendor: "Microsoft", user: "Skynet.Club", exe: "C:\\Windows\\System32\\cmd.exe", pid: 11352, ports: &[8787], up_bps: 2.0, down_bps: 2.0, blocked: false },
         D { kind: AppKind::App, name: "Feishu.exe", vendor: "字节跳动", user: "Skynet.Club", exe: "D:\\Programs\\Feishu\\app\\Feishu.exe", pid: 3544, ports: &[50225], up_bps: kb(10.8), down_bps: kb(10.8), blocked: false },
-        D { kind: AppKind::App, name: "TIM.exe", vendor: "腾讯", user: "Skynet.Club", exe: "C:\\Windows\\explorer.exe", pid: 7712, ports: &[], up_bps: 0.0, down_bps: 0.0, blocked: false },
-        D { kind: AppKind::App, name: "wps.exe", vendor: "金山办公", user: "Skynet.Club", exe: "C:\\Windows\\System32\\Taskmgr.exe", pid: 9048, ports: &[], up_bps: 0.0, down_bps: 0.0, blocked: false },
-        D { kind: AppKind::App, name: "360safe.exe", vendor: "奇虎360", user: "Skynet.Club", exe: "C:\\Windows\\System32\\control.exe", pid: 6204, ports: &[], up_bps: 0.0, down_bps: 0.0, blocked: false },
+        D { kind: AppKind::App, name: "explorer.exe", vendor: "Microsoft", user: "Skynet.Club", exe: "C:\\Windows\\explorer.exe", pid: 7712, ports: &[], up_bps: 0.0, down_bps: 0.0, blocked: false },
+        D { kind: AppKind::App, name: "Taskmgr.exe", vendor: "Microsoft", user: "Skynet.Club", exe: "C:\\Windows\\System32\\Taskmgr.exe", pid: 9048, ports: &[], up_bps: 0.0, down_bps: 0.0, blocked: false },
+        D { kind: AppKind::App, name: "control.exe", vendor: "Microsoft", user: "Skynet.Club", exe: "C:\\Windows\\System32\\control.exe", pid: 6204, ports: &[], up_bps: 0.0, down_bps: 0.0, blocked: false },
         D { kind: AppKind::Service, name: "spoolsv.exe", vendor: "Microsoft", user: "SYSTEM", exe: "C:\\Windows\\System32\\spoolsv.exe", pid: 4800, ports: &[49668], up_bps: 0.0, down_bps: 0.0, blocked: false },
         D { kind: AppKind::System, name: "svchost.exe", vendor: "Microsoft", user: "SYSTEM", exe: "C:\\Windows\\System32\\svchost.exe", pid: 1756, ports: &[135, 5040], up_bps: 0.0, down_bps: 0.0, blocked: false },
     ];
@@ -216,42 +216,29 @@ pub fn demo_snapshot() -> Snapshot {
             source: "registry".into(),
             key: "chrome-loc".into(),
         },
-        SensorUsage {
-            kind: SensorKind::Accelerometer,
-            app_name: "python.exe".into(),
-            exe: "C:\\Users\\Skynet.Club\\AppData\\Roaming\\uv\\python\\python.exe".into(),
-            publisher: "Python Software".into(),
-            user: "SKYNET-CLUB\\Skynet.Club".into(),
-            pid: Some(11352),
-            active: true,
-            started_at: 0,
-            stopped_at: None,
-            source: "registry".into(),
-            key: "python-acc".into(),
-        },
     ];
 
     let consent = Some(ConsentPrompt {
         id: 1,
-        app_key: "ime".into(),
-        app_name: "某输入法云组件".into(),
-        exe: "helper_cloud.exe".into(),
-        publisher: "Example IME Ltd.".into(),
+        app_key: "notepad".into(),
+        app_name: "notepad.exe".into(),
+        exe: "notepad.exe".into(),
+        publisher: "Microsoft".into(),
         user: "SKYNET-CLUB\\Skynet.Club".into(),
         pids: vec![1234],
         remote: "203.0.113.10:443（HTTPS）".into(),
         bytes_up: 126_000,
         bytes_down: 8_000,
         duration_secs: 18 * 60,
-        reason: "输入法通常不需要在后台长期联网上传".into(),
+        reason: "该应用通常不需要在后台长期联网上传".into(),
         tracing: false,
         evidence_dir: String::new(),
     });
 
     let privacy_rules = vec![
         PrivacyRule { app: "Weixin.exe".into(), allow: true },
-        PrivacyRule { app: "某清理工具".into(), allow: false },
-        PrivacyRule { app: "某输入法云组件.exe".into(), allow: false },
+        PrivacyRule { app: "Taskmgr.exe".into(), allow: false },
+        PrivacyRule { app: "notepad.exe".into(), allow: false },
     ];
 
     Snapshot {
