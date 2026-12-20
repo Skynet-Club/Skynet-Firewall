@@ -20,10 +20,9 @@ const WAVE_LEN: usize = 120;
 /// 表格行高。
 const ROW_H: f32 = 38.0;
 /// 详情卡上半区最大高度：分割线锚在这里，切换应用/页签时下面的 terminal 不上下窜。
-/// 310 能放下 System/svchost 这类长作用 + 风险提示；窗口矮时按下方保留区动态收缩。
-const DETAIL_TOP_MAX: f32 = 340.0;
-/// 上半区下面必须留给动作行、分割线、页签和 terminal 的最小高度。
-const DETAIL_BOTTOM_RESERVED: f32 = 137.0;
+/// 上半区下面必须留给动作行、分割线、页签和 terminal 的高度（动作 ~42 + 分隔 ~19 + 终端 ~198）。
+/// 滚动区吃掉除这块外的全部高度，terminal 才贴底、不悬浮。
+const DETAIL_BOTTOM_RESERVED: f32 = 265.0;
 
 // 总览右端的读数块：竖排三行，宽高都写死。
 // 宽度固定 = 图标那一列和数值右端都不会随数字位数移动；高度固定 = 三行永远在同一处。
@@ -2404,7 +2403,7 @@ impl Sentinel {
                     cell_text(ui, name_x, y, name_text_w, &app.name, name_color, false, 12.0);
                     if !app.blocked {
                         let mut ix = name_left + cols.name_w - 6.0;
-                        let icon = 12.0; // 行内图标边长，对齐 Demo 的 .sensor-glyph svg（13px 略收 1px）
+                        let icon = 20.0; // 行内图标边长：用户要求放大，图形语义要一眼看清
                         let pu = self.priv_ui.get(&app.key).copied().unwrap_or_default();
                         if !pu.upload_allowed {
                             let r = Rect::from_center_size(pos2(ix - icon / 2.0, y), vec2(icon, icon));
@@ -2596,8 +2595,7 @@ impl Sentinel {
             )
             .show(ui, |ui| {
                 // 上半区固定 280px：可选项多了在内部滚动，分割线不跟着上下跑。
-                let top_h =
-                    DETAIL_TOP_MAX.min((ui.available_height() - DETAIL_BOTTOM_RESERVED).max(200.0));
+                let top_h = (ui.available_height() - DETAIL_BOTTOM_RESERVED).max(120.0);
                 egui::ScrollArea::vertical()
                     .id_salt("detail_top")
                     .max_height(top_h)
@@ -3732,13 +3730,12 @@ fn short_exe(exe: &str) -> String {
 fn terminal_frame() -> Frame {
     Frame::NONE
         .fill(MATRIX_BG)
-        // Demo 的 .terminal-panel：padding 8px 12px 10px；但上下左右边距统一 12，
-        // 让绿底四周留白一致（用户要求底边距与左右一致）。
+        // 终端贴底：底部不留边距（用户要求「到底、不悬浮」），只留左/右 12、上 8。
         .inner_margin(Margin {
             left: 12,
             right: 12,
             top: 8,
-            bottom: 12,
+            bottom: 0,
         })
 }
 
@@ -3814,10 +3811,10 @@ fn paint_row_glyph(p: &egui::Painter, rect: Rect, glyph: RowGlyph, color: Color3
             p.line_segment([m(6.0, 21.0), m(18.0, 21.0)], Stroke::new(1.0, color.gamma_multiply(0.55)));
         }
         RowGlyph::Link => {
-            // 链：两段相交的圆角链环（Demo 的 LINK_SVG 简化成两条弧）
-            let r = rect.width() * 4.0 / 24.0;
-            p.circle_stroke(m(9.0, 9.0), r, stroke);
-            p.circle_stroke(m(15.0, 15.0), r, stroke);
+            // 长连接：两个水平互扣的链环（一眼能认出是「链接」）
+            let r = rect.width() * 4.5 / 24.0;
+            p.circle_stroke(m(9.5, 12.0), r, stroke);
+            p.circle_stroke(m(14.5, 12.0), r, stroke);
         }
         RowGlyph::Mic => {
             // 麦克风：胶囊 + 上弧 + 柄 + 底座
