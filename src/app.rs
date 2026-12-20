@@ -2552,13 +2552,13 @@ impl Sentinel {
             .frame(
                 Frame::NONE
                     .fill(theme::ROW)
-                    // Demo 的 .detail-scroll 是 16/12/16/16：左边和上边多 4px，
-                    // 让标题和左侧 KV 标签离面板边缘更远一点（对齐 HTML）。
+                    // 面板自身不再留内边距：各分区（滚动区/动作/终端）自己管自己的
+                    // 边距，否则终端会被面板边距二次内缩，左右下都对不上 Demo。
                     .inner_margin(Margin {
-                        left: 16,
-                        right: 12,
-                        top: 16,
-                        bottom: 12,
+                        left: 0,
+                        right: 0,
+                        top: 0,
+                        bottom: 0,
                     })
                     .stroke(Stroke::new(1.0, theme::SEP)),
             )
@@ -2571,6 +2571,15 @@ impl Sentinel {
                     .max_height(top_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        // Demo 的 .detail-scroll：padding 16px 12px 16px 16px（上/右/下/左）。
+                        Frame::NONE
+                            .inner_margin(Margin {
+                                left: 16,
+                                right: 12,
+                                top: 16,
+                                bottom: 16,
+                            })
+                            .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::Label::new(
@@ -2783,10 +2792,18 @@ impl Sentinel {
                         kv_sep(ui);
                         kv(ui, "累计上行", &human_bytes(app.total_up));
                         kv(ui, "累计下行", &human_bytes(app.total_down));
+                            });
                     }); // detail_top
 
                 // 动作固定在滚动区下方：即使当前进程的作用/警告很长，拦截和关闭也永远可见。
-                ui.add_space(8.0);
+                Frame::NONE
+                    .inner_margin(Margin {
+                        left: 12,
+                        right: 12,
+                        top: 8,
+                        bottom: 8,
+                    })
+                    .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 11.0;
                     let (label, icon, fg, hint) = if app.blocked {
@@ -2832,6 +2849,7 @@ impl Sentinel {
                         kill_req = true;
                     }
                 });
+                }); // end actions frame
 
                 ui.add_space(12.0);
                 ui.separator();
