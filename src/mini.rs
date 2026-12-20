@@ -187,7 +187,7 @@ pub fn paint(
     p.text(
         pos2(rect.left() + 16.0, rect.top() + 2.0),
         Align2::LEFT_TOP,
-        "SENTINEL",
+        "Skynet.Club",
         FontId::monospace(9.0),
         mx::SECONDARY,
     );
