@@ -1023,16 +1023,17 @@ impl Sentinel {
         // 放在最后：这层拖拽把手要盖在内容之上才收得到边缘的按下
         self.resize_edges(ui);
         self.consent_modal(&ctx);
-        // 灯在闪时 20fps 就够（380ms 的脉冲不会跳格）；用户刚点过开关/发过命令时也
-        // 保持 20fps 一小段，尽快把服务端确认和本地状态刷出来；否则 4fps——服务是
-        // 500ms 一帧，闲时 250ms 重绘能及时接住快照、界面更跟手。
+        // 周期性重绘只服务「波形图表」的数据刷新：服务 500ms 推一帧，这里闲时
+        // 也按 500ms 醒一次接快照即可。GUI 本身的响应不靠这个——egui 在鼠标
+        // 移动/点击时本来就会立即重绘；再叠加「交互后 1.2s 内 20fps」把开关的
+        // 本地状态和服务端确认立刻刷出来，跟手不卡顿。
         let recently_interacted = self
             .interact_at
             .map_or(false, |at| at.elapsed() < Duration::from_millis(1200));
         let ms = if self.up_blink.is_some() || self.down_blink.is_some() || recently_interacted {
             50
         } else {
-            250
+            500
         };
         ctx.request_repaint_after(Duration::from_millis(ms));
     }
