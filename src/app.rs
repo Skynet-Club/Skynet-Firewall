@@ -838,6 +838,10 @@ impl Sentinel {
                     eprintln!("火柴盒：按了 Esc");
                     back = true;
                 }
+                // 左上角 LOGO 用真实图标纹理（懒加载，跟标题栏同一张）。
+                if self.icon_tex.is_none() {
+                    self.icon_tex = Some(load_app_icon(ui.ctx()));
+                }
                 crate::mini::paint(
                     ui,
                     rect,
@@ -845,6 +849,7 @@ impl Sentinel {
                     exp.hovered(),
                     pin.hovered(),
                     self.mini_pinned,
+                    self.icon_tex.as_ref(),
                 );
             });
         if drag_pending {

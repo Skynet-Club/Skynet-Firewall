@@ -157,44 +157,16 @@ pub fn paint_expand(p: &Painter, rect: Rect, color: egui::Color32) {
     }
 }
 
-/// 火柴盒左上角的天网 LOGO：三角棱柱（顶面亮绿 + 内面暗绿 + 外框），
-/// 跟 Demo 的 .mini-logo SVG 同构。
-fn paint_logo(p: &Painter, rect: Rect) {
-    let m = |x: f32, y: f32| {
-        pos2(
-            rect.left() + x / 32.0 * rect.width(),
-            rect.top() + y / 32.0 * rect.height(),
-        )
-    };
-    // 外框六边形（深绿）
-    p.add(egui::Shape::convex_polygon(
-        vec![
-            m(16.0, 2.0),
-            m(29.0, 9.0),
-            m(29.0, 23.0),
-            m(16.0, 30.0),
-            m(3.0, 23.0),
-            m(3.0, 9.0),
-        ],
-        Color32::from_rgb(0x5e, 0xae, 0x3a),
-        Stroke::NONE,
-    ));
-    // 内面（暗绿）
-    p.add(egui::Shape::convex_polygon(
-        vec![m(16.0, 12.0), m(29.0, 12.0), m(16.0, 19.0), m(3.0, 12.0)],
-        Color32::from_rgb(0x2c, 0x5a, 0x1d),
-        Stroke::NONE,
-    ));
-    // 顶面（亮绿）
-    p.add(egui::Shape::convex_polygon(
-        vec![m(16.0, 2.0), m(29.0, 9.0), m(16.0, 16.0), m(3.0, 9.0)],
-        Color32::from_rgb(0x84, 0xcf, 0x4d),
-        Stroke::NONE,
-    ));
-}
-
 /// 画火柴盒内容。`rect` 是内容区（已扣掉外边距）。
-pub fn paint(ui: &mut Ui, rect: Rect, d: &MiniData, expand_hot: bool, pin_hot: bool, pinned: bool) {
+pub fn paint(
+    ui: &mut Ui,
+    rect: Rect,
+    d: &MiniData,
+    expand_hot: bool,
+    pin_hot: bool,
+    pinned: bool,
+    logo: Option<&egui::TextureHandle>,
+) {
     let p = ui.painter();
 
     // 第一行：上行 / 下行两组数。
@@ -204,7 +176,14 @@ pub fn paint(ui: &mut Ui, rect: Rect, d: &MiniData, expand_hot: bool, pin_hot: b
     // 数字本身是左对齐（跟着箭头长），最多 6 个字符（如 999.9K），不会越过竖线。
     let t = ui.input(|i| i.time);
     // LOGO + 呼吸点 + SENTINEL（Demo 的 .mini-brand）
-    paint_logo(p, Rect::from_min_size(pos2(rect.left(), rect.top() + 1.0), vec2(14.0, 14.0)));
+    if let Some(tex) = logo {
+        p.image(
+            tex.id(),
+            Rect::from_min_size(pos2(rect.left(), rect.top() + 1.0), vec2(14.0, 14.0)),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
     let pulse = (t * 1.8).fract();
     let dot_r = (2.0 + 1.2 * (1.0 - (2.0 * pulse - 1.0).abs())) as f32;
     p.circle_filled(pos2(rect.left() + 20.0, rect.top() + 8.0), dot_r, mx::PRIMARY);
@@ -255,7 +234,7 @@ pub fn paint(ui: &mut Ui, rect: Rect, d: &MiniData, expand_hot: bool, pin_hot: b
     if d.blocked > 0 {
         let num = d.blocked.to_string();
         let num_w = text_width(&num, 12.0);
-        let icon_s = 12.0; // 圆+斜杠图标（Demo 11px，放大后再缩小 35% ≈ 12px）
+        let icon_s = 9.0; // 圆+斜杠图标（再缩小 25%）
         let gap = 4.0;
         let total_w = icon_s + gap + num_w;
         let x0 = rect.right() - total_w;
