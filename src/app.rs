@@ -307,6 +307,9 @@ pub struct Sentinel {
     /// 上行灯 / 下行灯最近一次「看到数据」的时刻。None = 这段时间没动过。
     up_blink: Option<std::time::Instant>,
     down_blink: Option<std::time::Instant>,
+    /// 用户最近一次交互（点开关/发命令）的时刻。之后一小段时间内提高重绘频率，
+    /// 让 UI 立刻跟手，而不是等 1 秒的闲时重绘。
+    interact_at: Option<std::time::Instant>,
     /// 演示模式下波形滚动的下一个节拍：到点就推进一帧，模拟真实流量。
     demo_wave_at: Option<std::time::Instant>,
     /// 演示模式下推灯的下一个节拍（1 秒一次，跟真实快照节奏一致）。
@@ -495,6 +498,7 @@ impl Sentinel {
             app_icons: HashMap::new(),
             up_blink: None,
             down_blink: None,
+            interact_at: None,
             demo_wave_at: None,
             demo_blink_at: None,
             demo_term_at: None,
@@ -578,6 +582,7 @@ impl Sentinel {
             app_icons: HashMap::new(),
             up_blink: None,
             down_blink: None,
+            interact_at: None,
             demo_wave_at: None,
             demo_blink_at: None,
             demo_term_at: None,
@@ -1018,12 +1023,16 @@ impl Sentinel {
         // 放在最后：这层拖拽把手要盖在内容之上才收得到边缘的按下
         self.resize_edges(ui);
         self.consent_modal(&ctx);
-        // 灯在闪时 20fps 就够（380ms 的脉冲不会跳格）；不闪时 1fps——
-        // 数据本来就是一秒一帧，没必要时钟每秒醒四次。
-        let ms = if self.up_blink.is_some() || self.down_blink.is_some() {
+        // 灯在闪时 20fps 就够（380ms 的脉冲不会跳格）；用户刚点过开关/发过命令时也
+        // 保持 20fps 一小段，尽快把服务端确认和本地状态刷出来；否则 4fps——服务是
+        // 500ms 一帧，闲时 250ms 重绘能及时接住快照、界面更跟手。
+        let recently_interacted = self
+            .interact_at
+            .map_or(false, |at| at.elapsed() < Duration::from_millis(1200));
+        let ms = if self.up_blink.is_some() || self.down_blink.is_some() || recently_interacted {
             50
         } else {
-            1000
+            250
         };
         ctx.request_repaint_after(Duration::from_millis(ms));
     }
@@ -1431,6 +1440,8 @@ impl Sentinel {
             self.notice = Some(("服务未连接".into(), theme::DANGER));
             return;
         };
+        // 发了命令就立刻提高重绘频率，尽快把服务端确认刷出来。
+        self.interact_at = Some(std::time::Instant::now());
         match h.send(&cmd) {
             Ok(()) => {
                 if let Cmd::Block { key } = &cmd {
@@ -3086,6 +3097,7 @@ impl Sentinel {
         }
         if pref_changed {
             self.priv_ui.insert(app.key.clone(), pref);
+            self.interact_at = Some(std::time::Instant::now());
         }
         if block_req {
             self.toggle_block(&app);
