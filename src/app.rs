@@ -318,6 +318,8 @@ pub struct Sentinel {
     /// 上行灯 / 下行灯最近一次「看到数据」的时刻。None = 这段时间没动过。
     up_blink: Option<std::time::Instant>,
     down_blink: Option<std::time::Instant>,
+    /// 演示模式下波形滚动的下一个节拍：到点就推进一帧，模拟真实流量。
+    demo_wave_at: Option<std::time::Instant>,
     /// QA：把灯钉在某个亮度上（FWMON_QA_BLINK=0.3~1），静态截图才能核对灯长什么样。
     /// 0 = 正常行为，按真实数据闪。
     blink_fixed: f32,
@@ -500,6 +502,7 @@ impl Sentinel {
             app_icons: HashMap::new(),
             up_blink: None,
             down_blink: None,
+            demo_wave_at: None,
             blink_fixed: std::env::var("FWMON_QA_BLINK")
                 .ok()
                 .and_then(|s| s.parse::<f32>().ok())
@@ -580,6 +583,7 @@ impl Sentinel {
             app_icons: HashMap::new(),
             up_blink: None,
             down_blink: None,
+            demo_wave_at: None,
             // 测试里不读环境变量：同一份代码要跑出同样的行为
             blink_fixed: 0.0,
             conn_rings: std::collections::HashMap::new(),
@@ -938,6 +942,14 @@ impl Sentinel {
             self.up_blink = Some(std::time::Instant::now());
             self.down_blink = Some(std::time::Instant::now());
         }
+        // 演示模式波形滚动：每 400ms 推一帧，模拟真实流量的走带（否则图是死的）。
+        if self.helper.is_none() && self.snap.privileged {
+            let now = std::time::Instant::now();
+            if self.demo_wave_at.is_none_or(|at| now >= at) {
+                self.demo_wave_at = Some(now + Duration::from_millis(400));
+                self.demo_push_wave();
+            }
+        }
         // QA：到点用 egui 自带截图存一帧再退出（比屏幕拷贝可靠，不怕被别的窗口挡住）。
         if let Some(path) = self.qa_shot_path.clone() {
             if self.qa_shot_requested {
@@ -1247,6 +1259,26 @@ impl Sentinel {
                 let cut = w.down.len() - WAVE_LEN;
                 w.down.drain(..cut);
             }
+        }
+        push_point(&mut self.total, sum_up, sum_down);
+    }
+
+    /// 演示模式：推一帧带轻微波动的波形，让总览和每行的心电图动起来。
+    /// 用正弦做波动，不引入随机数依赖，形状稳定不抖。
+    fn demo_push_wave(&mut self) {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as f64 / 1000.0)
+            .unwrap_or(0.0);
+        let mut sum_up = 0.0_f64;
+        let mut sum_down = 0.0_f64;
+        for (i, app) in self.snap.apps.iter().enumerate() {
+            let up = app.up_bps * (1.0 + 0.18 * (t * 1.3 + i as f64 * 0.7).sin());
+            let down = app.down_bps * (1.0 + 0.18 * (t * 1.1 + i as f64 * 0.5).cos());
+            sum_up += up;
+            sum_down += down;
+            let w = self.waves.entry(app.key.clone()).or_default();
+            push_point(w, up, down);
         }
         push_point(&mut self.total, sum_up, sum_down);
     }
@@ -3700,12 +3732,13 @@ fn short_exe(exe: &str) -> String {
 fn terminal_frame() -> Frame {
     Frame::NONE
         .fill(MATRIX_BG)
-        // Demo 的 .terminal-panel：padding 8px 12px 10px（上/左右/下）。
+        // Demo 的 .terminal-panel：padding 8px 12px 10px；但上下左右边距统一 12，
+        // 让绿底四周留白一致（用户要求底边距与左右一致）。
         .inner_margin(Margin {
             left: 12,
             right: 12,
             top: 8,
-            bottom: 10,
+            bottom: 12,
         })
 }
 

@@ -209,6 +209,19 @@ pub fn paint(ui: &mut Ui, rect: Rect, d: &MiniData, expand_hot: bool, pin_hot: b
         [pos2(sep_x, y1 + 4.5), pos2(sep_x, y1 + 14.0)],
         Stroke::new(1.0, mx::DIVIDER),
     );
+    // 拦截数放第一行右端（Demo 的 .mini-blocked 在 mini-metrics 行右对齐）。
+    // 不能放第二行——那会跟「最忙应用 ↓速率」挤在同一右端重叠。
+    if d.blocked > 0 {
+        let text = format!("⊘{}", d.blocked);
+        let w = text_width(&text, 9.5);
+        p.text(
+            pos2(rect.right() - w, y1 + 3.0),
+            Align2::LEFT_TOP,
+            &text,
+            FontId::monospace(9.5),
+            mx::ALERT,
+        );
+    }
 
     // 第二行：最忙的应用 + 它的速率
     let y2 = rect.top() + 36.0;
@@ -249,23 +262,7 @@ pub fn paint(ui: &mut Ui, rect: Rect, d: &MiniData, expand_hot: bool, pin_hot: b
         );
     }
 
-    // 拦截数放第二行右端：曲线现在横贯整个下半区，压在上面会看不清
-    if d.blocked > 0 {
-        let text = format!("⊘{}", d.blocked);
-        let w = text_width(&text, 9.5);
-        let x = rect.right() - w;
-        if x > rect.left() + 23.0 + 20.0 {
-            p.text(
-                pos2(x, y2 + 1.0),
-                Align2::LEFT_TOP,
-                &text,
-                FontId::monospace(9.5),
-                mx::ALERT,
-            );
-        }
-    }
-
-    // 第三行：近 60 秒曲线 + 拦截数。
+    // 第三行：近 60 秒曲线。
     // 「最忙」与波形之间用一条暗线分开——这条线原来画在窗顶上，位置不对：
     // 顶上那条是装饰，这里这条是分组，后者才有信息量。
     let sep_y = rect.top() + 52.0;
