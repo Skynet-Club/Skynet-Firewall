@@ -24,16 +24,6 @@ const ROW_H: f32 = 38.0;
 /// 滚动区吃掉除这块外的全部高度，terminal 才贴底、不悬浮。
 const DETAIL_BOTTOM_RESERVED: f32 = 265.0;
 
-// 总览右端的读数块：竖排三行，宽高都写死。
-// 宽度固定 = 图标那一列和数值右端都不会随数字位数移动；高度固定 = 三行永远在同一处。
-/// 92 = 图标列 21（「峰值」两字）+ 最长数值 38 + 单位区 30，再留 3px 缝。
-/// 宽一多，图标和数字之间就空出一大截——这才是「icon 太靠左」的根源。
-const RATE_BLOCK_W: f32 = 92.0;
-/// 行距。13 时三行挤成一块，26 让每行都有呼吸。
-const RATE_LINE_H: f32 = 26.0;
-/// 单位区固定宽度：B/s 与 MB/s 都占这么宽，换单位时数字不会被推走。
-const SLOT_UNIT: f32 = 30.0;
-
 /// 灯熄灭时的颜色：深灰。不亮的时候它就只是一个小圆点，不参与表达方向。
 const LAMP_OFF: Color32 = Color32::from_rgb(0x45, 0x45, 0x45);
 
@@ -3656,39 +3646,6 @@ fn sparkline(ui: &Ui, rect: Rect, up: &[f64], down: &[f64], blocked: bool) {
     }
 }
 
-/// 读数块里的一行：图标贴左、数值右对齐到单位区左侧、单位贴右端。
-///
-/// 三行共用同一块矩形，图标自然对齐成一竖列，数值右端也对齐成一竖列。
-#[allow(dead_code)]
-fn rate_line(p: &egui::Painter, block: Rect, row: usize, label: &str, bps: f64, color: Color32) {
-    let (v, u) = human_rate(bps);
-    let cy = block.top() + RATE_LINE_H * (row as f32 + 0.5);
-    p.text(
-        pos2(block.left(), cy),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(10.5),
-        color,
-    );
-    // 数值右端、单位右端各自对齐到固定竖线。
-    // 单位若是左对齐，"B/s"(3 字符) 和 "MB/s"(4 字符) 会让整行右端差一个字符宽，
-    // 三行看着就参差——所以要两边都往右顶。
-    p.text(
-        pos2(block.right() - SLOT_UNIT, cy),
-        Align2::RIGHT_CENTER,
-        v,
-        FontId::monospace(10.5),
-        color,
-    );
-    p.text(
-        pos2(block.right(), cy),
-        Align2::RIGHT_CENTER,
-        u,
-        FontId::monospace(10.5),
-        color,
-    );
-}
-
 /// 总览波形：两条线叠画（上行蓝、下行绿）+ 三道淡网格。
 ///
 /// 归一化用窗口内峰值，不写绝对刻度：这是「波动记录仪」，看的是形状和相对高低；
@@ -4027,8 +3984,6 @@ enum WinBtn {
     Min,
     Max,
     Close,
-    /// 收进火柴盒（与浮窗右上角那个「弹出去」图标成对）
-    Mini,
 }
 
 fn win_button(ui: &mut Ui, kind: WinBtn) -> bool {
@@ -4066,26 +4021,6 @@ fn win_button(ui: &mut Ui, kind: WinBtn) -> bool {
         WinBtn::Close => {
             p.line_segment([r.left_top(), r.right_bottom()], stroke);
             p.line_segment([r.right_top(), r.left_bottom()], stroke);
-        }
-        WinBtn::Mini => {
-            // 中心实心块 + 四个角标（取景框）。块被框在四角里 = 收进火柴盒；
-            // 浮窗那个是「同一个块 + 四角向外的射线」= 弹出去。两块互为反相，成套。
-            //
-            // 不用完整方框：那样跟旁边的「最大化」空方框几乎一样，一眼分不出。
-            let ctr = r.center();
-            let half = r.height() * 0.26;
-            p.rect_filled(
-                Rect::from_center_size(ctr, vec2(half * 2.0, half * 2.0)),
-                CornerRadius::same(0),
-                c,
-            );
-            let arm = r.height() * 0.30;
-            let off = vec2(r.width() * 0.5, r.height() * 0.5);
-            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let corner = pos2(ctr.x + sx * off.x, ctr.y + sy * off.y);
-                p.line_segment([corner, pos2(corner.x - sx * arm, corner.y)], stroke);
-                p.line_segment([corner, pos2(corner.x, corner.y - sy * arm)], stroke);
-            }
         }
     }
     resp.clicked()
@@ -4552,48 +4487,6 @@ fn toggle_switch(ui: &mut Ui, on: &mut bool) -> bool {
     }
 }
 
-#[allow(dead_code)]
-fn folder_icon_button(ui: &mut Ui) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 24.0), Sense::click());
-    let resp = resp.on_hover_text("选择取证保存目录");
-    let p = ui.painter();
-    let bg = if resp.hovered() {
-        theme::ROW_HOVER
-    } else {
-        theme::FIELD
-    };
-    p.rect_filled(rect, CornerRadius::same(3), bg);
-    p.rect_stroke(
-        rect,
-        CornerRadius::same(3),
-        Stroke::new(1.0, theme::FIELD_BORDER),
-        StrokeKind::Inside,
-    );
-    let color = if resp.hovered() {
-        theme::TEXT
-    } else {
-        theme::DIM
-    };
-    let r = rect.shrink(7.0);
-    // 文件夹小图标：上方标签页 + 下方主体
-    let tab = Rect::from_min_size(
-        pos2(r.left() + 1.0, r.top() + 1.0),
-        vec2(r.width() * 0.42, r.height() * 0.26),
-    );
-    p.rect_filled(tab, CornerRadius::same(1), color);
-    let body = Rect::from_min_size(
-        pos2(r.left() + 1.0, r.top() + r.height() * 0.28),
-        vec2(r.width() - 2.0, r.height() * 0.62),
-    );
-    p.rect_stroke(
-        body,
-        CornerRadius::same(2),
-        Stroke::new(1.4, color),
-        StrokeKind::Inside,
-    );
-    resp.clicked()
-}
-
 fn fmt_duration(secs: u64) -> String {
     if secs < 60 {
         format!("{secs} 秒")
@@ -4875,19 +4768,6 @@ fn conn_metric(c: &Conn, dirs: ConnDirs) -> f64 {
     }
 }
 
-/// 详情卡里的端口：多于 4 个就折叠，否则一串逗号会把整行撑爆。
-fn ports_detail(ports: &[u16]) -> String {
-    if ports.is_empty() {
-        return "—".to_string();
-    }
-    let head: Vec<String> = ports.iter().take(4).map(|p| p.to_string()).collect();
-    if ports.len() <= 4 {
-        head.join(", ")
-    } else {
-        format!("{} 等 {} 个", head.join(", "), ports.len())
-    }
-}
-
 /// 包数的短格式：1234 → `1.2k`，免得顶栏被一串数字撑开。
 #[allow(dead_code)]
 fn compact_num(n: u64) -> String {
@@ -4903,7 +4783,6 @@ fn compact_num(n: u64) -> String {
 /// 连接行行高：Demo 的 .term-body 是 10px/1.8 行高（≈18px），跟它对齐。
 const CONN_ROW_H: f32 = 18.0;
 /// 窗口很矮时终端至少给 4 行，避免内容区塌没。
-const MIN_TERM_BODY_H: f32 = CONN_ROW_H * 4.0;
 
 // 连接行的列布局。本地端口列定宽，右三列（状态→远端端口→对端）锚定右缘，
 // 对端列吃剩余宽度。绘制与测试共用同一组数。
@@ -5041,10 +4920,6 @@ mod tests {
             sensor_devices: Vec::new(),
             sensor_history: Vec::new(),
             consent: None,
-            evidence_active: false,
-            evidence_label: String::new(),
-            evidence_target: String::new(),
-            evidence_session_dir: String::new(),
             privacy_rules: Vec::new(),
         }
     }
@@ -5430,15 +5305,6 @@ mod tests {
         assert_eq!(compact_num(1_500_000), "1.5M");
     }
 
-    /// 端口多了要折叠，否则详情卡那一行被逗号撑爆。
-    #[test]
-    fn ports_detail_folds_long_lists() {
-        assert_eq!(ports_detail(&[]), "—");
-        assert_eq!(ports_detail(&[80]), "80");
-        assert_eq!(ports_detail(&[1, 2, 3, 4]), "1, 2, 3, 4");
-        assert_eq!(ports_detail(&[1, 2, 3, 4, 5]), "1, 2, 3, 4 等 5 个");
-    }
-
     /// 点表头切换排序：名字升序 / 带宽降序，两种排法结果必须不同。
     #[test]
     fn sorting_by_name_and_rate_differ() {
@@ -5709,42 +5575,6 @@ mod tests {
         // 单个应用的波形也要各存一份
         assert!(s.waves.contains_key("k1"));
         assert!(s.waves.contains_key("k2"));
-    }
-
-    /// 读数块只占右端一窄条，不能把波形挤没。
-    #[test]
-    fn rate_block_leaves_room_for_the_chart() {
-        let narrow = 980.0 - 300.0 - 20.0; // 最小窗口 − 详情面板 − 边距
-        assert!(
-            RATE_BLOCK_W + 120.0 < narrow,
-            "读数块 {RATE_BLOCK_W}px 挤掉太多波形（可用 {narrow}px）"
-        );
-    }
-
-    /// 单位有 B/s、KB/s、MB/s 三种宽度，都必须在固定列里放得下。
-    #[test]
-    fn every_unit_fits_the_fixed_column() {
-        for u in ["B/s", "KB/s", "MB/s", "GB/s"] {
-            let w = u.chars().count() as f32 * 6.3; // 10.5px 等宽约 6.3px/字符
-            assert!(
-                w <= SLOT_UNIT - 2.0,
-                "单位 {u} 宽 {w}px，固定列只有 {SLOT_UNIT}px"
-            );
-        }
-    }
-
-    /// 最长的一行（标签 + 数字 + 单位）必须塞进块宽，否则会压到波形上。
-    #[test]
-    fn longest_rate_line_fits_the_block() {
-        let label = 21.0; // 「↑ ₚ」按两字宽保守估
-        let number = 6.0 * 6.3; // "999.99" 六位，10.5px 等宽约 6.3px/字符
-        let need = label + number + SLOT_UNIT;
-        assert!(
-            need <= RATE_BLOCK_W,
-            "最长一行要 {need}px，块宽只有 {RATE_BLOCK_W}px"
-        );
-        let (v, u) = human_rate(999_990_000.0);
-        assert_eq!((v.as_str(), u), ("999.99", "MB/s"));
     }
 
     /// 多端口只显示第一个 + 计数，不能出现「5672 25…」这种看起来像端口 25 的东西。

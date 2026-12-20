@@ -1,12 +1,11 @@
 //! 隐私上传授权（0.5.0 基础版）。
 //!
 //! 默认保护：本地工具/输入法等不应联网的应用出现后台外部长连接时，
-//! 先阻断，再让用户选择“否/拦截”或“是/允许”；勾选“事件追溯”时只对当前事件
-//! 做定向取证。本模块只负责状态机、规则和证据文件，WFP 操作由 service 执行。
+//! 先阻断，再让用户选择“否/拦截”或“是/允许”。本模块只负责状态机与规则，
+//! WFP 操作由 service 执行。
 
 use crate::model::{AppNet, ConsentPrompt, Snapshot};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -35,38 +34,22 @@ struct RulesFile {
     allow: Vec<String>,
     #[serde(default)]
     deny: Vec<String>,
-    #[serde(default)]
-    evidence_dir: Option<String>,
 }
 
 struct Watch {
     first_seen: u64,
 }
 
-struct EvidenceSession {
-    prompt_id: u64,
-    app_key: String,
-    app_name: String,
-    until: u64,
-    dir: PathBuf,
-    seq: u64,
-    prev_hash: String,
-}
-
 pub struct PrivacyGuard {
     rules_path: PathBuf,
-    data_dir: PathBuf,
     allow: HashSet<String>,
     deny: HashSet<String>,
-    custom_evidence_dir: Option<String>,
     pending: Option<ConsentPrompt>,
     prompt_created_at: u64,
     next_id: u64,
     watch: HashMap<String, Watch>,
-    evidence: Option<EvidenceSession>,
     min_duration: u64,
     decision_timeout: u64,
-    evidence_secs: u64,
 }
 
 impl PrivacyGuard {
@@ -79,94 +62,19 @@ impl PrivacyGuard {
             .unwrap_or_default();
         Self {
             rules_path,
-            data_dir,
             allow: file.allow.into_iter().collect(),
             deny: file.deny.into_iter().collect(),
-            custom_evidence_dir: file.evidence_dir.filter(|s| !s.trim().is_empty()),
             pending: None,
             prompt_created_at: 0,
             next_id: (crate::model::now_unix() % 1_000_000) + 1,
             watch: HashMap::new(),
-            evidence: None,
             min_duration: if fast { 5 } else { 30 },
             decision_timeout: if fast { 12 } else { 30 },
-            evidence_secs: if fast { 90 } else { 15 * 60 },
         }
     }
 
     pub fn pending(&self) -> Option<&ConsentPrompt> {
         self.pending.as_ref()
-    }
-
-    pub fn evidence_active(&self) -> bool {
-        self.evidence.is_some()
-    }
-
-    pub fn evidence_label(&self) -> String {
-        self.evidence
-            .as_ref()
-            .map(|e| format!("正在取证：{}", e.app_name))
-            .unwrap_or_default()
-    }
-
-    pub fn evidence_root(&self) -> PathBuf {
-        self.custom_evidence_dir
-            .as_ref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.data_dir.join("evidence"))
-    }
-
-    pub fn evidence_dir_display(&self) -> String {
-        self.evidence_root().display().to_string()
-    }
-
-    pub fn evidence_target(&self) -> String {
-        self.evidence
-            .as_ref()
-            .map(|e| e.app_key.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn evidence_session_dir(&self) -> String {
-        self.evidence
-            .as_ref()
-            .map(|e| e.dir.display().to_string())
-            .unwrap_or_default()
-    }
-
-    pub fn set_evidence_dir(
-        &mut self,
-        path: String,
-        now: u64,
-        snap: &Snapshot,
-    ) -> Vec<PrivacyAction> {
-        let mut actions = Vec::new();
-        let trimmed = path.trim().trim_matches('"').to_string();
-        self.custom_evidence_dir = if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        };
-        self.save_rules();
-        let dir_display = self.evidence_dir_display();
-        if let Some(p) = self.pending.as_mut() {
-            p.evidence_dir = dir_display;
-        }
-        let tracing = self.pending.as_ref().map(|p| p.tracing).unwrap_or(false);
-        if self.evidence.is_some() {
-            self.stop_evidence(now, "dir_changed", &mut actions);
-            if tracing {
-                if let Some(p) = self.pending.clone() {
-                    let _ = self.start_evidence(&p, now, snap, &mut actions);
-                }
-            }
-        }
-        actions.push(PrivacyAction::Log {
-            what: "evidence_dir".into(),
-            target: self.evidence_dir_display(),
-            detail: "取证保存目录已变更".into(),
-        });
-        actions
     }
 
     pub fn rules(&self) -> Vec<crate::model::PrivacyRule> {
@@ -207,7 +115,6 @@ impl PrivacyGuard {
             version: 1,
             allow: self.allow.iter().cloned().collect(),
             deny: self.deny.iter().cloned().collect(),
-            evidence_dir: self.custom_evidence_dir.clone(),
         };
         if let Ok(text) = serde_json::to_string_pretty(&doc) {
             let _ = std::fs::write(&self.rules_path, text);
@@ -223,17 +130,7 @@ impl PrivacyGuard {
     ) -> Vec<PrivacyAction> {
         let mut actions = Vec::new();
 
-        // 1. 正在取证的会话：按秒采样目标应用；到期自动结束。
-        if let Some(ev) = self.evidence.as_ref() {
-            if now >= ev.until {
-                self.stop_evidence(now, "timeout", &mut actions);
-            } else {
-                let target = snap.apps.iter().find(|a| a.key == ev.app_key).cloned();
-                self.evidence_sample(now, target.as_ref(), &mut actions);
-            }
-        }
-
-        // 2. 弹窗超时 = 默认拒绝。
+        // 1. 弹窗超时 = 默认拒绝。
         if let Some(p) = self.pending.clone() {
             if now >= self.prompt_created_at.saturating_add(self.decision_timeout) {
                 self.pending = None;
@@ -300,8 +197,6 @@ impl PrivacyGuard {
                     "{}（{}）：后台外部长连接 {} 秒，{}",
                     category, reason_text, dur, "当前无前台操作"
                 ),
-                tracing: false,
-                evidence_dir: self.evidence_dir_display(),
             };
             self.pending = Some(prompt.clone());
             self.prompt_created_at = now;
@@ -361,208 +256,6 @@ impl PrivacyGuard {
         actions
     }
 
-    pub fn evidence_toggle(
-        &mut self,
-        prompt_id: u64,
-        on: bool,
-        now: u64,
-        snap: &Snapshot,
-    ) -> Vec<PrivacyAction> {
-        let mut actions = Vec::new();
-        if on {
-            let Some(p) = self.pending.clone() else {
-                return actions;
-            };
-            if p.id != prompt_id {
-                return actions;
-            }
-            if self.evidence.is_none() {
-                let _ = self.start_evidence(&p, now, snap, &mut actions);
-            }
-            if let Some(p) = self.pending.as_mut() {
-                p.tracing = true;
-            }
-        } else {
-            if self
-                .pending
-                .as_ref()
-                .map(|p| p.id == prompt_id)
-                .unwrap_or(false)
-            {
-                if let Some(p) = self.pending.as_mut() {
-                    p.tracing = false;
-                }
-            }
-            if self
-                .evidence
-                .as_ref()
-                .map(|e| e.prompt_id == prompt_id)
-                .unwrap_or(false)
-            {
-                self.stop_evidence(now, "user_stop", &mut actions);
-            }
-        }
-        actions
-    }
-
-    pub fn stop_evidence(&mut self, now: u64, reason: &str, actions: &mut Vec<PrivacyAction>) {
-        let Some(ev) = self.evidence.take() else {
-            return;
-        };
-        self.write_manifest(&ev);
-        if let Some(p) = self.pending.as_mut() {
-            if p.id == ev.prompt_id {
-                p.tracing = false;
-            }
-        }
-        actions.push(PrivacyAction::Log {
-            what: "evidence_stop".into(),
-            target: ev.app_key.clone(),
-            detail: format!("取证结束（{reason}），共 {} 条采样", ev.seq),
-        });
-        let _ = now;
-    }
-
-    fn start_evidence(
-        &mut self,
-        p: &ConsentPrompt,
-        now: u64,
-        snap: &Snapshot,
-        actions: &mut Vec<PrivacyAction>,
-    ) -> Result<(), String> {
-        let _ = snap;
-        let mut root = self.evidence_root();
-        let mut dir = root.join(format!("incident-{}", p.id));
-        if std::fs::create_dir_all(&dir).is_err() {
-            // 用户指定目录不可写时退回默认 ProgramData，避免静默丢证据。
-            root = self.data_dir.join("evidence");
-            dir = root.join(format!("incident-{}", p.id));
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        }
-        let meta = serde_json::json!({
-            "version": 1,
-            "incident_id": p.id,
-            "started_at": now,
-            "until": now + self.evidence_secs,
-            "app_key": p.app_key,
-            "app_name": p.app_name,
-            "exe": p.exe,
-            "publisher": p.publisher,
-            "user": p.user,
-            "pids": p.pids,
-            "remote": p.remote,
-            "reason": p.reason,
-            "scope": "仅当前事件关联应用组的连接/上传元数据；不含内容、音视频或 TLS 明文",
-        });
-        let _ = std::fs::write(
-            dir.join("meta.json"),
-            serde_json::to_string_pretty(&meta).unwrap_or_default(),
-        );
-        let mut ev = EvidenceSession {
-            prompt_id: p.id,
-            app_key: p.app_key.clone(),
-            app_name: p.app_name.clone(),
-            until: now + self.evidence_secs,
-            dir,
-            seq: 0,
-            prev_hash: "genesis".into(),
-        };
-        ev.seq += 1;
-        let _ = Self::write_evidence_line(
-            &mut ev,
-            now,
-            "session_start",
-            serde_json::json!({ "app": p.app_name, "exe": p.exe, "remote": p.remote }),
-        );
-        self.evidence = Some(ev);
-        actions.push(PrivacyAction::Log {
-            what: "evidence_start".into(),
-            target: p.app_key.clone(),
-            detail: format!("开始定向取证：{}", p.app_name),
-        });
-        Ok(())
-    }
-
-    fn write_evidence_line(
-        ev: &mut EvidenceSession,
-        now: u64,
-        event: &str,
-        payload: serde_json::Value,
-    ) -> Result<(), String> {
-        let base = serde_json::json!({
-            "seq": ev.seq,
-            "ts": now,
-            "event": event,
-            "prev_hash": ev.prev_hash,
-            "payload": payload,
-        });
-        let base_text = serde_json::to_string(&base).map_err(|e| e.to_string())?;
-        let mut h = Sha256::new();
-        h.update(ev.prev_hash.as_bytes());
-        h.update(base_text.as_bytes());
-        let hash = format!("{:x}", h.finalize());
-        let mut line = base;
-        line["hash"] = serde_json::Value::String(hash.clone());
-        ev.prev_hash = hash;
-        let path = ev.dir.join("timeline.jsonl");
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(|e| e.to_string())?;
-        use std::io::Write;
-        writeln!(f, "{}", serde_json::to_string(&line).unwrap_or_default())
-            .map_err(|e| e.to_string())
-    }
-
-    fn evidence_sample(
-        &mut self,
-        now: u64,
-        target: Option<&AppNet>,
-        actions: &mut Vec<PrivacyAction>,
-    ) {
-        let Some(ev) = self.evidence.as_mut() else {
-            return;
-        };
-        let payload = match target {
-            Some(a) => serde_json::json!({
-                "app": a.name,
-                "pids": a.pids,
-                "blocked": a.blocked,
-                "up_bps": a.up_bps,
-                "down_bps": a.down_bps,
-                "total_up": a.total_up,
-                "total_down": a.total_down,
-                "conns": a.conn_list.iter().map(|c| serde_json::json!({
-                    "proto": c.proto,
-                    "peer": c.peer,
-                    "state": c.state,
-                    "sent": c.sent,
-                    "recv": c.recv,
-                })).collect::<Vec<_>>(),
-            }),
-            None => serde_json::json!({ "missing": true }),
-        };
-        ev.seq += 1;
-        let _ = Self::write_evidence_line(ev, now, "sample", payload);
-        let _ = actions;
-    }
-
-    fn write_manifest(&self, ev: &EvidenceSession) {
-        let mut out = String::new();
-        for name in ["meta.json", "timeline.jsonl"] {
-            if let Ok(bytes) = std::fs::read(ev.dir.join(name)) {
-                let mut h = Sha256::new();
-                h.update(&bytes);
-                out.push_str(&format!("{:x}  {name}\n", h.finalize()));
-            }
-        }
-        out.push_str(&format!(
-            "final_seq {}\nfinal_hash {}\n",
-            ev.seq, ev.prev_hash
-        ));
-        let _ = std::fs::write(ev.dir.join("manifest.sha256"), out);
-    }
 }
 
 /// 明确属于“本地工具、通常不需要联网”的应用类别（初始模板，不是厂商黑名单）。
@@ -658,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn local_only_long_connection_prompts_and_records_evidence() {
+    fn local_only_long_connection_prompts() {
         let dir = std::env::temp_dir().join(format!("skynet-privacy-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut g = PrivacyGuard::new(dir.clone());
@@ -680,19 +373,11 @@ mod tests {
             .any(|x| matches!(x, PrivacyAction::Block { .. })));
         let p = g.pending().cloned().expect("应生成上传授权提示");
         assert!(p.reason.contains("输入法"));
-        let _ = g.evidence_toggle(p.id, true, 132, &snap);
-        assert!(g.evidence_active());
-        let _ = g.evidence_toggle(p.id, false, 133, &snap);
-        assert!(!g.evidence_active());
         let actions = g.decide(p.id, true, 134);
         assert!(actions
             .iter()
             .any(|x| matches!(x, PrivacyAction::Unblock { .. })));
         assert!(g.pending().is_none());
-        let ev_dir = dir.join("evidence").join(format!("incident-{}", p.id));
-        assert!(ev_dir.join("meta.json").exists());
-        assert!(ev_dir.join("timeline.jsonl").exists());
-        assert!(ev_dir.join("manifest.sha256").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

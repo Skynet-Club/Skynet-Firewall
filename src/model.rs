@@ -186,11 +186,6 @@ pub struct ConsentPrompt {
     pub bytes_down: u64,
     pub duration_secs: u64,
     pub reason: String,
-    #[serde(default)]
-    pub tracing: bool,
-    /// 当前取证保存根目录（默认 ProgramData\SkynetFirewall\evidence）
-    #[serde(default)]
-    pub evidence_dir: String,
 }
 
 /// 本机传感器设备存在性
@@ -242,17 +237,6 @@ pub struct Snapshot {
     /// 待处理的上传授权弹窗
     #[serde(default)]
     pub consent: Option<ConsentPrompt>,
-    /// 是否有定向取证会话正在运行
-    #[serde(default)]
-    pub evidence_active: bool,
-    #[serde(default)]
-    pub evidence_label: String,
-    /// 当前正在取证的目标应用 key（没有为空）
-    #[serde(default)]
-    pub evidence_target: String,
-    /// 当前取证会话保存目录（没有为空）
-    #[serde(default)]
-    pub evidence_session_dir: String,
     /// 已记住的上传授权规则（来自 privacy_rules.json）
     #[serde(default)]
     pub privacy_rules: Vec<PrivacyRule>,
@@ -280,12 +264,6 @@ pub enum Cmd {
     SetLevel { level: SecurityLevel },
     /// 回答上传授权弹窗：true=允许，false=拦截（否）。
     ConsentDecision { id: u64, allow: bool },
-    /// 勾选/取消“事件追溯”复选框，定向开始/停止取证。
-    EvidenceToggle { prompt_id: u64, on: bool },
-    /// 停止当前取证会话。
-    EvidenceStop,
-    /// 设置取证保存根目录。
-    EvidenceDir { path: String },
     /// 设置/撤销已记住的上传授权规则：Some(true)=允许，Some(false)=拦截，None=撤销。
     PrivacySet { app: String, allow: Option<bool> },
     /// 摘掉当前生效的防火墙规则（保留用户意图）。GUI 关闭时发。

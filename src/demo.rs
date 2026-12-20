@@ -229,8 +229,6 @@ pub fn demo_snapshot() -> Snapshot {
         bytes_down: 8_000,
         duration_secs: 18 * 60,
         reason: "该应用通常不需要在后台长期联网上传".into(),
-        tracing: false,
-        evidence_dir: String::new(),
     });
 
     let privacy_rules = vec![
@@ -254,10 +252,6 @@ pub fn demo_snapshot() -> Snapshot {
         sensor_devices: vec![],
         sensor_history: vec![],
         consent,
-        evidence_active: false,
-        evidence_label: String::new(),
-        evidence_target: String::new(),
-        evidence_session_dir: String::new(),
         privacy_rules,
     }
 }

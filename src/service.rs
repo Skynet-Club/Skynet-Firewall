@@ -323,11 +323,7 @@ fn serve_client(pipe: HANDLE, backend: &mut WindowsBackend) {
             let actions = privacy.tick(now, &snap, fg);
             apply_privacy_actions(actions, backend, &mut ledger, Some(&mut snap));
             snap.consent = privacy.pending().cloned();
-            snap.evidence_active = privacy.evidence_active();
-            snap.evidence_label = privacy.evidence_label();
-            snap.evidence_target = privacy.evidence_target();
-            snap.evidence_session_dir = privacy.evidence_session_dir();
-        snap.privacy_rules = privacy.rules();
+            snap.privacy_rules = privacy.rules();
 
             let deltas = crate::ledger::flow_deltas(&mut prev_totals, &snap.apps);
             if prev_totals.len() > 64 {
@@ -514,33 +510,6 @@ fn handle_cmd(
                 },
             )
         }
-        Cmd::EvidenceToggle { prompt_id, on } => {
-            let actions = privacy.evidence_toggle(prompt_id, on, now_unix(), last);
-            apply_privacy_actions(actions, backend, ledger, None);
-            (
-                "evidence_toggle",
-                format!("#{prompt_id}"),
-                format!("on={on}"),
-                true,
-                if on {
-                    "已开始定向取证（仅记录当前事件相关元数据）".to_string()
-                } else {
-                    "已停止定向取证".to_string()
-                },
-            )
-        }
-        Cmd::EvidenceStop => {
-            let mut actions = Vec::new();
-            privacy.stop_evidence(now_unix(), "user_stop", &mut actions);
-            apply_privacy_actions(actions, backend, ledger, None);
-            (
-                "evidence_stop",
-                String::new(),
-                String::new(),
-                true,
-                "已停止定向取证".to_string(),
-            )
-        }
         Cmd::PrivacySet { app, allow } => {
             privacy.set_rule(&app, allow);
             let detail = match allow {
@@ -549,17 +518,6 @@ fn handle_cmd(
                 None => "revoke",
             };
             ("privacy_set", app, detail.to_string(), true, "已更新上传授权规则".to_string())
-        }
-        Cmd::EvidenceDir { path } => {
-            let actions = privacy.set_evidence_dir(path.clone(), now_unix(), last);
-            apply_privacy_actions(actions, backend, ledger, None);
-            (
-                "evidence_dir",
-                path,
-                String::new(),
-                true,
-                "取证保存目录已设置".to_string(),
-            )
         }
         // 服务模式下 GUI 关闭不应该解除防护；规则留给服务继续执行。
         Cmd::Release => (
