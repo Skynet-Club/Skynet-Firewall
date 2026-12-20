@@ -246,8 +246,6 @@ fn layout_cols(avail: f32) -> Cols {
 
 pub struct Sentinel {
     helper: Option<Helper>,
-    /// 演示模式（FWMON_DEMO=1）：不连服务、塞假数据，截图对齐用。
-    demo: bool,
     snap: Snapshot,
     /// 当前主视图：网络页 / 传感器页
     view: ViewKind,
@@ -456,7 +454,6 @@ impl Sentinel {
         let mut this = Self {
             pinned,
             helper,
-            demo,
             snap,
             view: start_view,
             priv_ui: HashMap::new(),
@@ -544,7 +541,6 @@ impl Sentinel {
     pub(crate) fn for_test(snap: Snapshot) -> Self {
         Self {
             helper: None,
-            demo: false,
             snap,
             view: ViewKind::Network,
             priv_ui: HashMap::new(),
@@ -933,14 +929,15 @@ impl Sentinel {
 
     pub fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        // 演示模式锁 1x：等 native_pixels_per_point 确立后再压（new() 里压会拿到 None，
-        // 除成 1.0 反而没效果）。每帧幂等，稳定后不再变化。
-        if self.demo {
-            ctx.set_pixels_per_point(1.0);
-        }
         self.pump(&ctx);
         self.expire_blink();
         self.try_reconnect();
+        // 演示模式没有真实快照推灯，就按脉冲节奏反复点亮两盏方向灯，
+        // 模拟 Demo 里网卡灯的 CSS 动画（否则灯永远是灭的）。
+        if self.helper.is_none() && self.snap.privileged && self.up_blink.is_none() {
+            self.up_blink = Some(std::time::Instant::now());
+            self.down_blink = Some(std::time::Instant::now());
+        }
         // QA：到点用 egui 自带截图存一帧再退出（比屏幕拷贝可靠，不怕被别的窗口挡住）。
         if let Some(path) = self.qa_shot_path.clone() {
             if self.qa_shot_requested {
@@ -2877,15 +2874,9 @@ impl Sentinel {
 
                 // 终端窗体：头部（TCP/UDP 开关 + 方向灯）和连接行包在同一块绿底里，
                 // 对齐 Demo 的 .terminal-panel（head 和 body 一起）。
-                const TERM_HEAD_H: f32 = 24.0;
                 const TERM_HEAD_BODY_GAP: f32 = 6.0;
-                const TERM_FRAME_V: f32 = 12.0;
-                // 头部也进窗体后，连接区高度 = 剩余高度 − 头部 − 头/体间距 − 窗体上下内边距。
-                let body_h = (ui.available_height()
-                    - TERM_FRAME_V
-                    - TERM_HEAD_H
-                    - TERM_HEAD_BODY_GAP)
-                    .max(MIN_TERM_BODY_H);
+                // Demo 的 .term-body 固定 148px；连接行填满这个高度，不再吃剩余高度。
+                const TERM_BODY_H: f32 = 148.0;
 
                 let mut new_tab: Option<ConnTab> = None;
                 let mut toggle_dir: Option<Dir> = None;
@@ -2935,8 +2926,8 @@ impl Sentinel {
                     // UDP 没有数据时也占满整宽，不能缩成一行文字的宽度。
                     let full_w = ui.available_width();
                     ui.set_min_width(full_w);
-                    ui.set_min_height(body_h);
-                    ui.set_max_height(body_h);
+                    ui.set_min_height(TERM_BODY_H);
+                    ui.set_max_height(TERM_BODY_H);
                     if shown.is_empty() {
                         ui.label(
                             RichText::new(empty_hint)
@@ -2950,7 +2941,7 @@ impl Sentinel {
                         egui::ScrollArea::vertical()
                             .id_salt("connterm")
                             .auto_shrink([false, false])
-                            .max_height(148.0)
+                            .max_height(TERM_BODY_H)
                             .show_rows(ui, CONN_ROW_H, shown.len(), |ui, range| {
                                 for i in range {
                                     if let Some(c) = shown.get(i) {
