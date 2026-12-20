@@ -3129,7 +3129,7 @@ fn extract_exe_icon(exe: &str) -> Option<egui::ColorImage> {
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
     };
     use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
-    use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON};
+    use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
     use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
 
     let wide: Vec<u16> = exe.encode_utf16().chain(std::iter::once(0)).collect();
@@ -3140,7 +3140,7 @@ fn extract_exe_icon(exe: &str) -> Option<egui::ColorImage> {
             FILE_FLAGS_AND_ATTRIBUTES(0),
             Some(&mut shfi),
             size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_SMALLICON,
+            SHGFI_ICON | SHGFI_LARGEICON,
         )
     };
     if ret == 0 || shfi.hIcon.0.is_null() {
@@ -3251,7 +3251,10 @@ fn extract_exe_icon(exe: &str) -> Option<egui::ColorImage> {
             rgba[dst] = color[src + 2]; // R
             rgba[dst + 1] = color[src + 1]; // G
             rgba[dst + 2] = color[src]; // B
-            rgba[dst + 3] = if bit != 0 { 255 } else { 0 };
+            // 遮罩 GetDIBits 在部分图标上会拿到全 0（图标就全透明）。
+            // 退回「黑 = 透明」启发式兜底：非黑像素一律不透明，保证图标可见。
+            let is_black = color[src] == 0 && color[src + 1] == 0 && color[src + 2] == 0;
+            rgba[dst + 3] = if bit != 0 || !is_black { 255 } else { 0 };
         }
     }
     Some(egui::ColorImage::from_rgba_unmultiplied(
@@ -3390,7 +3393,7 @@ fn kind_badge(ui: &Ui, kind: AppKind, x: f32, y: f32) -> f32 {
 
 /// 名字列里的应用图标：有真实进程图标就用纹理，没有就退回按名字配色的占位。
 fn app_icon(ui: &Ui, tex: Option<&egui::TextureHandle>, name: &str, x: f32, y: f32) -> f32 {
-    let r = Rect::from_center_size(pos2(x + 9.0, y), vec2(18.0, 18.0));
+    let r = Rect::from_center_size(pos2(x + 10.0, y), vec2(20.0, 20.0));
     let p = ui.painter();
     match tex {
         Some(t) => {
