@@ -8,12 +8,11 @@
 - 每个应用一条 60 秒心电波形
 - 一键阻断：按 **exe 路径** 断掉这个应用，不影响同终端里的其他程序
 - 阻断规则持久化：关掉界面、重启机器后规则还在，应用一出现就自动拦住
-- 上传授权（0.5.0 基础版）：本地工具/输入法后台长连接上传时先阻断并询问，
-  允许才放行；可勾选“事件追溯”做定向取证
-- 传感器观测（0.4.0 第一阶段）：摄像头、麦克风、位置服务最近由哪个应用使用；
+- 上传授权（基础版）：本地工具/输入法后台长连接上传时先阻断并询问，允许才放行
+- 传感器观测（第一阶段）：摄像头、麦克风、位置服务最近由哪个应用使用；
   加速度传感器显示本机是否存在（不按应用归因）
 
-> 版本：0.5.1。观测与按应用阻断（WFP）可用，GUI 不再提权；
+> 版本：0.6.0。观测与按应用阻断（WFP）可用，GUI 不再提权；
 > 自动入站端口防护（Linux 版的三档安全级别）还没做。
 >
 > 支持 Windows 10 / Windows 11 x64（含家庭版）。GUI 以普通用户运行，
@@ -30,7 +29,7 @@ Skynet-Firewall.exe        GUI，普通用户身份，不需要 UAC
    │  命名管道 \\.\pipe\skynet-firewall
    │  NDJSON：每秒两帧 Snapshot，命令一行一条
    ▼
-fwservice.exe              Windows 服务，LocalSystem
+Skynet-Firewall.exe run    Windows 服务，LocalSystem（同一个 exe）
                            采集 + WFP 拦截 + 账本
 ```
 
@@ -121,8 +120,7 @@ cargo build --release
 
 产物：
 
-- `target\release\Skynet-Firewall.exe`（GUI）
-- `target\release\fwservice.exe`（服务 + 安装工具）
+- `target\release\Skynet-Firewall.exe`（GUI + 服务 + 安装工具，单 exe）
 
 ## 安装与运行
 
@@ -138,21 +136,21 @@ cargo build --release
 
 ```powershell
 # 管理员 PowerShell
-.\target\release\fwservice.exe console
+.\target\release\Skynet-Firewall.exe console
 # 另一个普通 PowerShell
 .\target\release\Skynet-Firewall.exe
 ```
 
-排障 / 运维子命令：
+排障 / 运维子命令（同一个 exe，用子命令区分）：
 
 ```powershell
-.\fwservice.exe query      # 服务状态
-.\fwservice.exe start|stop
-.\fwservice.exe --once     # 打一份快照就退出，不碰 WFP
-.\fwservice.exe --release  # 清理 pid 文件（WFP 会话随进程退出自动摘除）
+.\Skynet-Firewall.exe query      # 服务状态
+.\Skynet-Firewall.exe start|stop
+.\Skynet-Firewall.exe --once     # 打一份快照就退出，不碰 WFP
+.\Skynet-Firewall.exe --release  # 清理 pid 文件（WFP 会话随进程退出自动摘除）
 
 # 管理员自检：给一个真实 exe 挂四条 WFP 过滤器，立刻撤销（不写 rules.json）
-.\fwservice.exe --wfp-selftest C:\Windows\System32\notepad.exe
+.\Skynet-Firewall.exe --wfp-selftest C:\Windows\System32\notepad.exe
 
 .\Skynet-Firewall.exe --ledger-top 24h
 .\Skynet-Firewall.exe --ledger-tail 20
@@ -177,9 +175,8 @@ cargo build --release
 
 ## 代码入口
 
-- `src/bin/fwmon.rs`：GUI（二进制名 `Skynet-Firewall`）
-- `src/bin/fwservice.rs`：服务宿主 + install/uninstall/start/stop/query
-- `src/service.rs`：SCM 分发、命名管道服务、NDJSON 会话
+- `src/bin/fwmon.rs`：统一入口（二进制名 `Skynet-Firewall`）——GUI 与服务/安装共用，按子命令分发
+- `src/service.rs`：SCM 分发、命名管道服务、NDJSON 会话、安装/卸载/启停
 - `src/client.rs`：GUI 侧的管道客户端
 - `src/platform.rs`：Win32 观测后端
 - `src/firewall.rs`：WFP 过滤器 + 持久化 + 断旧连接

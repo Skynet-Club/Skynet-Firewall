@@ -206,18 +206,9 @@ pub struct Snapshot {
     pub apps: Vec<AppNet>,
     /// 采集出错时告诉界面上的人，而不是静默显示 0。
     pub error: Option<String>,
-    /// 拦截计数器。WFP 不提供按过滤器的计数，恒为 0；
-    /// 字段保留是为了协议兼容。
-    #[serde(default)]
-    pub blocked_pkts: u64,
-    #[serde(default)]
-    pub blocked_bytes: u64,
     /// 高危端口防护是否开着
     #[serde(default)]
     pub security_level: SecurityLevel,
-    /// 旧字段：1.0.44 及以前是二态开关。留着让老快照仍能读，界面不再用它。
-    #[serde(default)]
-    pub high_risk_guard: bool,
     /// 用户设的拦截规则总数（含应用当前没开着的）。界面统计用它，
     /// 而不是「当前生效的条数」——后者会随应用开关而跳动。
     #[serde(default)]

@@ -269,7 +269,6 @@ pub struct Sentinel {
     /// 排序键必须单调，否则每秒重排，用户点按钮时那一行已经移位了
     /// （本项目踩过：点击落到了已经移到该位置的其他行）。
     rate_order: HashMap<String, f64>,
-    last_snap_ts: u64,
     /// 最近一次操作的结果，显示在底部，别让人猜「点下去到底成没成」。
     notice: Option<(String, Color32)>,
     /// 用户自己点过/按过方向键选行之后，就不再自动跟第一行。
@@ -336,9 +335,6 @@ pub struct Sentinel {
     mini_drag_pending: bool,
     /// DWM 边框/圆角当前是否已经是火柴盒样式；只在进出火柴盒时改一次。
     mini_chrome_applied: bool,
-    /// 每个应用「最近 60 秒新建了多少连接」的滚动窗口。
-    /// 单看一秒抖动太大（一次请求要连 4 个地址就是 4），一分钟窗口才读得出趋势。
-    conn_rings: std::collections::HashMap<String, crate::model::ConnRing>,
 }
 
 /// 用户点关闭时该怎么处理
@@ -471,7 +467,6 @@ impl Sentinel {
             conn_dirs: ConnDirs::default(),
             sort_by: SortBy::default(),
             rate_order: HashMap::new(),
-            last_snap_ts: 0,
             notice: None,
             user_picked: false,
             total: Wave::default(),
@@ -507,7 +502,6 @@ impl Sentinel {
                 .and_then(|s| s.parse::<f32>().ok())
                 .filter(|v| (0.0..=1.0).contains(v) && *v > 0.0)
                 .unwrap_or(0.0),
-            conn_rings: std::collections::HashMap::new(),
             mini_mode: false,
             big_size: None,
             big_outer: None,
@@ -562,7 +556,6 @@ impl Sentinel {
             conn_dirs: ConnDirs::default(),
             sort_by: SortBy::default(),
             rate_order: HashMap::new(),
-            last_snap_ts: 0,
             notice: None,
             user_picked: false,
             pinned: None,
@@ -588,7 +581,6 @@ impl Sentinel {
             demo_term_at: None,
             // 测试里不读环境变量：同一份代码要跑出同样的行为
             blink_fixed: 0.0,
-            conn_rings: std::collections::HashMap::new(),
             // 测试基线：不是火柴盒形态（大窗）。关窗行为的断言只看这个字段。
             mini_mode: false,
             big_size: None,
@@ -709,6 +701,8 @@ impl Sentinel {
                 egui::WindowLevel::AlwaysOnTop,
             ));
         }
+        // 尺寸命令会触发重绘，但显式叫醒一次更稳：浮窗第一帧就自续 120ms 动画。
+        ctx.request_repaint();
     }
 
     /// 从火柴盒弹回大窗。
@@ -863,7 +857,6 @@ impl Sentinel {
     fn drop_ui_for_background(&mut self) {
         self.icon_tex = None;
         self.waves.clear();
-        self.conn_rings.clear();
         self.rate_order.clear();
         self.total = Wave::default();
         crate::platform::trim_working_set();
@@ -909,6 +902,8 @@ impl Sentinel {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    // 主窗收起时没有数据事件就不会重绘；显式叫醒，别让浮窗停在最后一帧。
+                    ctx.request_repaint();
                 }
                 TrayCmd::Quit => self.quit_from_tray(ctx),
             }
@@ -1031,7 +1026,7 @@ impl Sentinel {
         //   3) 演示模式没有真实快照，demo 波形/终端滚动靠定时器推进，需要一个兜底周期。
         let recently_interacted = self
             .interact_at
-            .map_or(false, |at| at.elapsed() < Duration::from_millis(1200));
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(1200));
         let blinking = self.up_blink.is_some() || self.down_blink.is_some();
         let demo_mode = self.helper.is_none() && self.snap.privileged;
         if blinking || recently_interacted {
@@ -1060,23 +1055,15 @@ impl Sentinel {
         }
         for line in lines {
             if let Ok(snap) = serde_json::from_str::<Snapshot>(&line) {
-                if snap.ts != self.last_snap_ts {
-                    self.last_snap_ts = snap.ts;
-                    self.push_waves(&snap);
-                    // 每秒推进一格「新建连接」窗口；消失的应用顺手清掉，不攒垃圾
-                    for a in &snap.apps {
-                        self.conn_rings
-                            .entry(a.key.clone())
-                            .or_default()
-                            .push(a.connects_per_sec);
-                    }
-                    let live: Vec<String> = snap.apps.iter().map(|a| a.key.clone()).collect();
-                    self.conn_rings.retain(|k, _| live.contains(k));
-                    // 应用退出后，它的波形/排序冻结值也要清掉，否则长跑几天会攒一堆死 key。
-                    self.waves.retain(|k, _| live.contains(k));
-                    self.rate_order.retain(|k, _| live.contains(k));
-                    got = true;
-                }
+                // 服务端每 500ms 推一条新快照，每条都带着新数据（速率/连接/进程都在变），
+                // 直接按条处理即可。早前按 `snap.ts != last_snap_ts` 去重，但 ts 是秒级
+                // 分辨率，会把 2Hz 的快照活活砍成 1Hz（波形和「新建连接」窗口都少走一半）。
+                self.push_waves(&snap);
+                let live: Vec<String> = snap.apps.iter().map(|a| a.key.clone()).collect();
+                // 应用退出后，它的波形/排序冻结值也要清掉，否则长跑几天会攒一堆死 key。
+                self.waves.retain(|k, _| live.contains(k));
+                self.rate_order.retain(|k, _| live.contains(k));
+                got = true;
                 // helper 是管理员，它的成功/失败界面看不到，只能靠这条通道回传。
                 if let Some(n) = &snap.notice {
                     let color = if n.contains("失败") {
@@ -1333,7 +1320,7 @@ impl Sentinel {
         let remote_port = remote_ports[(t / 900) % remote_ports.len()];
         let local_port = 49152 + ((t / 900) % 16000) as u16;
         let state = states[(t / 900) % states.len()];
-        let up_biased = (t / 900) % 2 == 0;
+        let up_biased = (t / 900).is_multiple_of(2);
         let up = if up_biased { 1200.0 + (t % 9000) as f64 } else { 120.0 };
         let down = if up_biased { 160.0 } else { 2200.0 + (t % 9000) as f64 };
         app.conn_list.push(Conn {
@@ -1468,6 +1455,11 @@ impl Sentinel {
         }
         let blocked = app.blocked;
         let key = app.key.clone();
+        // 乐观更新：先把本地快照里的 blocked 翻过去，让开关立刻响应；服务端下一条
+        // 快照会带回确认结果——成功就保持一致，失败自动翻回（配合 notice 说明原因）。
+        if let Some(a) = self.snap.apps.iter_mut().find(|a| a.key.as_str() == key.as_str()) {
+            a.blocked = !blocked;
+        }
         if blocked {
             self.send(Cmd::Unblock { key });
         } else {
@@ -3540,6 +3532,7 @@ fn app_icon(ui: &Ui, tex: Option<&egui::TextureHandle>, x: f32, y: f32) -> f32 {
     21.0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cell_text(ui: &Ui, x: f32, y: f32, w: f32, text: &str, color: Color32, right: bool, size: f32) {
     let (pos, align) = if right {
         (pos2(x + w, y), Align2::RIGHT_CENTER)
@@ -3744,12 +3737,13 @@ fn short_exe(exe: &str) -> String {
 fn terminal_frame() -> Frame {
     Frame::NONE
         .fill(MATRIX_BG)
-        // 终端贴底：底部不留边距（用户要求「到底、不悬浮」），只留左/右 12、上 8。
+        // 对齐 Demo 的 .terminal-panel padding（上 8 / 右 12 / 下 10 / 左 12）：
+        // 左下右都留边距，列表贴底但不顶死底边。
         .inner_margin(Margin {
             left: 12,
             right: 12,
             top: 8,
-            bottom: 0,
+            bottom: 10,
         })
 }
 
@@ -4767,7 +4761,7 @@ fn compact_num(n: u64) -> String {
 
 /// 连接行行高：Demo 的 .term-body 是 10px/1.8 行高（≈18px），跟它对齐。
 const CONN_ROW_H: f32 = 18.0;
-/// 窗口很矮时终端至少给 4 行，避免内容区塌没。
+// 窗口很矮时终端至少给 4 行，避免内容区塌没。
 
 // 连接行的列布局。本地端口列定宽，右三列（状态→远端端口→对端）锚定右缘，
 // 对端列吃剩余宽度。绘制与测试共用同一组数。
@@ -4896,9 +4890,6 @@ mod tests {
             ],
             error: None,
             security_level: crate::model::SecurityLevel::Medium,
-            blocked_pkts: 0,
-            blocked_bytes: 0,
-            high_risk_guard: true,
             rule_count: 0,
             notice: None,
             sensors: Vec::new(),

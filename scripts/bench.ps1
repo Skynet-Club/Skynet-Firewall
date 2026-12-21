@@ -6,7 +6,7 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $root
 
-$svc = Join-Path $root "target\release\fwservice.exe"
+$svc = Join-Path $root "target\release\Skynet-Firewall.exe"
 $gui = Join-Path $root "target\release\Skynet-Firewall.exe"
 if (-not (Test-Path $svc) -or -not (Test-Path $gui)) {
     throw "先 cargo build --release"

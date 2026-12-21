@@ -13,10 +13,6 @@ path = "src/lib.rs"
 name = "Skynet-Firewall"
 path = "src/bin/fwmon.rs"
 
-[[bin]]
-name = "fwservice"
-path = "src/bin/fwservice.rs"
-
 [dependencies]
 eframe = { version = "0.36", default-features = false, features = [
     "accesskit",

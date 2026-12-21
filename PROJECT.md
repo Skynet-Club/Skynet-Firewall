@@ -1,14 +1,15 @@
 ﻿# 天网哨兵 / Windows 版
 
 - 仓库目录：`skynet-firewall-for-Windows`
-- 当前版本：0.5.1
+- 当前版本：0.6.0
 - 起点：从 Linux 版 `skynet-firewall` 1.0.76（Windows M1 演示分支）剥离
 - 构建目标：`x86_64-pc-windows-msvc`
 
 ## 这是什么
 
-纯 Windows 的联网进程观测与按应用阻断工具。GUI `Skynet-Firewall.exe`（普通用户）+
-`fwservice.exe`（LocalSystem 服务），两者通过命名管道走 NDJSON 协议。
+纯 Windows 的联网进程观测与按应用阻断工具。**单一 exe** `Skynet-Firewall.exe`：
+默认（无参数）是 GUI（普通用户），带 `run` 是 LocalSystem 服务，带 `install` 等
+子命令是安装工具。GUI 与服务通过命名管道走 NDJSON 协议。
 
 ## 技术栈
 
@@ -18,9 +19,8 @@ Rust 2021；eframe/egui 0.36（glow）；Win32
 
 ## 代码入口
 
-- `src/bin/fwmon.rs`: GUI，二进制名 `Skynet-Firewall`
-- `src/bin/fwservice.rs`: 服务宿主 + install/uninstall/start/stop/query
-- `src/service.rs`: SCM、命名管道服务、NDJSON 会话
+- `src/bin/fwmon.rs`: 统一入口，二进制名 `Skynet-Firewall`（GUI 与服务/安装共用，按子命令分发）
+- `src/service.rs`: SCM、命名管道服务、NDJSON 会话、install/uninstall/start/stop/query
 - `src/client.rs`: GUI 侧管道客户端
 - `src/platform.rs`: Win32 观测后端
 - `src/firewall.rs`: WFP 过滤器、持久化、断旧连接

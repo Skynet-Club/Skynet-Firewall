@@ -279,6 +279,8 @@ fn serve_client(pipe: HANDLE, backend: &mut WindowsBackend) {
         if STOP.load(Ordering::SeqCst) {
             break;
         }
+        // 本轮是否处理过命令：处理过就立刻推一帧快照，别让用户干等下一个 500ms tick。
+        let mut cmd_handled = false;
 
         // 读命令（非阻塞）
         let mut avail = 0u32;
@@ -301,14 +303,17 @@ fn serve_client(pipe: HANDLE, backend: &mut WindowsBackend) {
                 match serde_json::from_str::<Cmd>(&line) {
                     Ok(Cmd::Quit) => return,
                     Ok(cmd) => {
-                        handle_cmd(cmd, backend, &last, &mut notice, &mut ledger, &mut privacy)
+                        handle_cmd(cmd, backend, &last, &mut notice, &mut ledger, &mut privacy);
+                        cmd_handled = true;
                     }
                     Err(e) => eprintln!("看不懂的命令：{e}"),
                 }
             }
         }
 
-        if last_send.elapsed() >= Duration::from_millis(500) {
+        // 处理过命令就立刻推一帧（把 WFP 改动的结果/notice 马上回给界面），
+        // 否则按 500ms 节奏推。
+        if cmd_handled || last_send.elapsed() >= Duration::from_millis(500) {
             let mut snap = backend.snapshot(0);
             snap.ts = now_unix();
             let (sensors, sensor_devices) = crate::sensors::collect(&snap);
@@ -869,3 +874,94 @@ pub fn ensure_admin_and_rerun(args: &[String]) -> bool {
 }
 
 use std::os::windows::ffi::OsStrExt;
+
+/// 统一二进制的服务管理 CLI 入口。GUI 与服务共用一个 exe：SCM 以
+/// `"Skynet-Firewall.exe" run` 注册服务，普通用户双击（无子命令）则进 GUI。
+///
+/// 返回进程退出码：0 成功 / 1 失败 / 2 用法错误。
+pub fn cli_main() -> i32 {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let sub = args.first().map(String::as_str);
+
+    let admin_cmd = matches!(
+        sub,
+        Some("install") | Some("upgrade") | Some("uninstall") | Some("start") | Some("stop")
+    );
+    if admin_cmd && ensure_admin_and_rerun(&args) {
+        return 0;
+    }
+
+    let result = match sub {
+        Some("run") => {
+            install_panic_logger();
+            run_dispatcher().map(|()| "服务已退出".to_string())
+        }
+        Some("install") => install().map(|()| "服务已安装并启动".to_string()),
+        Some("upgrade") => (|| {
+            let _ = stop();
+            let _ = uninstall();
+            install()?;
+            Ok("服务已升级并启动".to_string())
+        })(),
+        Some("uninstall") => {
+            uninstall().map(|()| "服务已卸载（rules 与账本保留）".to_string())
+        }
+        Some("start") => start().map(|()| "服务已启动".to_string()),
+        Some("stop") => stop().map(|()| "服务已停止".to_string()),
+        Some("query") => match query() {
+            Ok(Some(state)) => Ok(format!("服务状态：{state}")),
+            Ok(None) => Ok("服务未安装".to_string()),
+            Err(e) => Err(e),
+        },
+        Some("console") => {
+            install_panic_logger();
+            println!("前台运行管道服务，Ctrl+C 结束");
+            run_console().map(|()| "服务已退出".to_string())
+        }
+        Some("--once") => once(),
+        Some("--release") => crate::firewall::release_all().map(|()| {
+            "WFP 动态会话在进程退出时已自动摘除过滤器；用户意图仍保留在 rules.json".to_string()
+        }),
+        Some("--wfp-selftest") => {
+            let exe = args
+                .get(1)
+                .cloned()
+                .or_else(|| std::env::current_exe().ok().map(|p| p.display().to_string()))
+                .unwrap_or_default();
+            crate::firewall::selftest(&exe)
+                .map(|()| format!("WFP 自检通过：{exe} 的四条过滤器已建立并立即撤销"))
+        }
+        _ => {
+            eprintln!(
+                "用法：Skynet-Firewall install|upgrade|uninstall|start|stop|query|run|console\n\
+                 \x20     Skynet-Firewall --once | --release | --wfp-selftest [exe]"
+            );
+            return 2;
+        }
+    };
+
+    match result {
+        Ok(msg) => {
+            println!("{msg}");
+            0
+        }
+        Err(e) => {
+            eprintln!("失败：{e}");
+            1
+        }
+    }
+}
+
+/// 打印一份快照就退出（不碰 WFP），供命令行核对。
+fn once() -> Result<String, String> {
+    let mut be = WindowsBackend::new_observer();
+    let mut snap = be.snapshot(0);
+    snap.ts = now_unix();
+    if let Some(note) = be.take_note() {
+        snap.notice = Some(note);
+    }
+    let (sensors, devices) = crate::sensors::collect(&snap);
+    snap.sensors = sensors;
+    snap.sensor_devices = devices;
+    serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())
+}

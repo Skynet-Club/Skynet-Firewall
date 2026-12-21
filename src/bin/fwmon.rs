@@ -4,11 +4,20 @@
 use fwcore::app::Sentinel;
 
 fn main() -> eframe::Result {
+    // 服务管理 CLI（install/uninstall/query/--once…）与账本 CLI 都要往控制台输出。
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let service_cli = is_service_cli(args.first().map(String::as_str));
+    attach_parent_console(service_cli || wants_ledger_cli());
+
     // 账本查询模式：不开窗口、不抢单实例锁（账本文件普通用户读得到）。
-    attach_parent_console_for_ledger();
     if let Some(code) = ledger_cli() {
         std::process::exit(code);
     }
+    // 服务管理：与 GUI 共用一个 exe，SCM 以 `"Skynet-Firewall.exe" run` 注册服务。
+    if service_cli {
+        std::process::exit(fwcore::service::cli_main());
+    }
+
     install_gui_diagnostics();
 
     // 第二次双击叫回已有窗口，不再弹 UAC：GUI 永远不提权。
@@ -46,16 +55,10 @@ fn main() -> eframe::Result {
             if !demo {
                 app.attach_tray(fwcore::tray::start(cc.egui_ctx.clone()));
             }
-            // 但托盘叫不醒「主窗口已经收起」时的浮窗：没有数据事件就没有重绘，
-            // 浮窗会停在最后一帧——显示着几分钟前的数字，比不显示更误导。
-            // 所以留一个 1Hz 心跳。代价是窗口全收起时每秒一次 208x88 的重绘。
-            {
-                let ctx = cc.egui_ctx.clone();
-                std::thread::spawn(move || loop {
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                    ctx.request_repaint();
-                });
-            }
+            // 浮窗（火柴盒）自绘里已经 `request_repaint_after(120ms)` 做 LED 脉冲动画，
+            // 只要它被画过一帧就会自续。这里不再加无条件 1Hz 心跳——那会让真实模式
+            // 闲时每秒醒一次，破坏「靠新快照事件驱动、闲时彻底休眠」的约定。
+            // 叫醒浮窗这件事改在托盘 Show / 进火柴盒时显式 request_repaint（见 app.rs）。
             Ok(Box::new(app))
         }),
     );
@@ -77,6 +80,24 @@ fn main() -> eframe::Result {
 
 fn wants_ledger_cli() -> bool {
     std::env::args().skip(1).any(|a| a.starts_with("--ledger"))
+}
+
+/// 第一个参数是不是服务管理子命令。
+fn is_service_cli(sub: Option<&str>) -> bool {
+    matches!(
+        sub,
+        Some("install")
+            | Some("upgrade")
+            | Some("uninstall")
+            | Some("start")
+            | Some("stop")
+            | Some("query")
+            | Some("run")
+            | Some("console")
+            | Some("--once")
+            | Some("--release")
+            | Some("--wfp-selftest")
+    )
 }
 
 /// 崩溃时留日志并弹窗，避免 GUI（windows 子系统）无声闪退。
@@ -144,9 +165,9 @@ fn show_error_box(text: &str) {
 }
 
 /// GUI 走 windows 子系统，正常启动不会再带一个控制台窗口。
-/// 账本查询要从终端看输出，只有带 `--ledger-*` 时才附着到父进程的控制台。
-fn attach_parent_console_for_ledger() {
-    if !wants_ledger_cli() {
+/// 账本查询 / 服务管理要从终端看输出，带这类参数时才附着到父进程的控制台。
+fn attach_parent_console(need: bool) {
+    if !need {
         return;
     }
     use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};

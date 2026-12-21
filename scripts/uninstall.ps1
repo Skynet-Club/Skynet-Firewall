@@ -10,10 +10,10 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw "需要管理员权限：右键 PowerShell -> 以管理员身份运行，再执行本脚本"
 }
 
-Get-Process Skynet-Firewall, fwservice, fwhelper -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process Skynet-Firewall, fwservice -ErrorAction SilentlyContinue | Stop-Process -Force
 
 $dest = Join-Path $env:ProgramFiles "SkynetFirewall"
-$service = Join-Path $dest "fwservice.exe"
+$service = Join-Path $dest "Skynet-Firewall.exe"
 if (Test-Path $service) {
     & $service uninstall
 } else {

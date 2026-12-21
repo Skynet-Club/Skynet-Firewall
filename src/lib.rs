@@ -5,8 +5,8 @@
 //! nftables 代码不在这个仓库里。
 //!
 //! 两个二进制：
-//! - `Skynet-Firewall`：界面，普通用户身份，通过命名管道连接服务；
-//! - `fwservice`：LocalSystem 服务（采集 + WFP 拦截），也是 install/uninstall 工具。
+//! - `Skynet-Firewall`：单一 exe。默认（无参数）是界面，普通用户身份通过命名管道连接服务；
+//! - 同一 exe 带 `run` 参数是 LocalSystem 服务（采集 + WFP 拦截），带 `install` 等子命令是安装工具。
 
 #[cfg(not(target_os = "windows"))]
 compile_error!("skynet-firewall-for-Windows 只支持 Windows；Linux 版请用 skynet-firewall。");

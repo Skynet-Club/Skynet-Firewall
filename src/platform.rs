@@ -1258,7 +1258,6 @@ pub mod windows {
                 error: None,
                 notice: None,
                 security_level: SecurityLevel::Low,
-                high_risk_guard: false,
                 rule_count: self.guard.rule_count(),
                 ..Default::default()
             }

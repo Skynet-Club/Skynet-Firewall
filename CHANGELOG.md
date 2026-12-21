@@ -1,5 +1,20 @@
 # 更新日志
 
+## 0.6.0
+
+- 单 exe 封装：GUI 与 LocalSystem 服务合并为一个 `Skynet-Firewall.exe`，
+  无参数是界面、`run` 是服务、`install/upgrade/uninstall/start/stop/query`
+  是运维子命令（对齐 Skynet Files 的单文件模式）。
+- 响应提速：
+  - 拦截开关乐观更新——点击立刻翻转，服务端下一条快照带回确认，失败自动翻回；
+  - 服务端处理完命令立刻回推一帧快照，不再等下一个 500ms tick；
+  - 修复 `snap.ts` 秒级分辨率把 2Hz 快照砍成 1Hz 的去重 bug；
+  - 去掉无条件 1Hz 心跳线程，真实模式闲时真正休眠（叫醒浮窗改为显式 request_repaint）。
+- 清理死代码：删 `blocked_pkts` / `blocked_bytes` / `high_risk_guard` 等恒为 0
+  的协议字段，删 GUI 里从不显示的 `conn_rings` 累加。
+- terminal 底部边距对齐 Demo（`bottom: 10px`）。
+- 文档/脚本：README、PROJECT 与安装脚本改为单 exe 口径，清掉 `fwhelper` 残留引用。
+
 ## 0.5.1
 
 - 上传授权弹窗交互优化：

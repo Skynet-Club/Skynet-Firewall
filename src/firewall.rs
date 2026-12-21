@@ -154,7 +154,7 @@ impl Guard {
                     rules: read_rules(),
                     engine: None,
                     applied: BTreeMap::new(),
-                    startup_note: Some("已有一个 fwservice 在运行，本次不接管防火墙".to_string()),
+                    startup_note: Some("已有一个服务实例在运行，本次不接管防火墙".to_string()),
                 };
             }
             Err(e) => Some(format!("写 service.pid 失败：{e}")),
@@ -523,13 +523,15 @@ fn claim_pid_file() -> Result<bool, String> {
         if let Ok(pid) = text.trim().parse::<u32>() {
             if pid != std::process::id() && process_alive(pid) {
                 // PID 会复用：盘上的旧 pid 可能已经被一个无关进程占用。
-                // 只有它现在确实还是 fwservice.exe，才算另一个助手在运行。
+                // 单 exe 后服务进程名是 Skynet-Firewall.exe；旧版是 fwservice.exe，两个都认。
                 let is_helper = crate::platform::windows::process_exe(pid)
                     .map(|p| {
-                        p.rsplit(['\\', '/'])
+                        let name = p
+                            .rsplit(['\\', '/'])
                             .next()
                             .unwrap_or("")
-                            .eq_ignore_ascii_case("fwservice.exe")
+                            .to_ascii_lowercase();
+                        name == "fwservice.exe" || name == "skynet-firewall.exe"
                     })
                     .unwrap_or(false);
                 if is_helper {

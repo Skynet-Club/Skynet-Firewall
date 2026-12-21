@@ -18,7 +18,7 @@ $dest = Join-Path $env:ProgramFiles "SkynetFirewall"
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 
 # 旧版本/旧服务先停掉，否则 exe 被占用无法覆盖
-Get-Process Skynet-Firewall, fwservice, fwhelper -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process Skynet-Firewall, fwservice -ErrorAction SilentlyContinue | Stop-Process -Force
 
 $oldService = Join-Path $dest "fwservice.exe"
 if (Test-Path $oldService) {
@@ -33,10 +33,9 @@ if ($svc) {
 }
 
 Copy-Item (Join-Path $src "Skynet-Firewall.exe") $dest -Force
-Copy-Item (Join-Path $src "fwservice.exe") $dest -Force
 
-# 注册并启动 LocalSystem 服务
-& (Join-Path $dest "fwservice.exe") install
+# 注册并启动 LocalSystem 服务（单 exe：GUI 与服务共用，SCM 以 `"Skynet-Firewall.exe" run` 注册）
+& (Join-Path $dest "Skynet-Firewall.exe") install
 if ($LASTEXITCODE -ne 0) { throw "服务安装失败" }
 
 $startMenu = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs"
