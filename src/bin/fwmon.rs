@@ -7,7 +7,9 @@ fn main() -> eframe::Result {
     // 服务管理 CLI（install/uninstall/query/--once…）与账本 CLI 都要往控制台输出。
     let args: Vec<String> = std::env::args().skip(1).collect();
     let service_cli = is_service_cli(args.first().map(String::as_str));
-    attach_parent_console(service_cli || wants_ledger_cli());
+    // 便携模式是 GUI 用 UAC 拉起、隐藏窗口跑的后端，不挂父控制台。
+    let portable = args.first().map(String::as_str) == Some("portable");
+    attach_parent_console((service_cli && !portable) || wants_ledger_cli());
 
     // 账本查询模式：不开窗口、不抢单实例锁（账本文件普通用户读得到）。
     if let Some(code) = ledger_cli() {
@@ -94,6 +96,7 @@ fn is_service_cli(sub: Option<&str>) -> bool {
             | Some("query")
             | Some("run")
             | Some("console")
+            | Some("portable")
             | Some("--once")
             | Some("--release")
             | Some("--wfp-selftest")

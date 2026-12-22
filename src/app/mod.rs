@@ -422,6 +422,35 @@ impl Helper {
     }
 }
 
+/// 便携（绿色）模式：没有已安装并运行的服务时，用 UAC 拉起自身做一次性后端
+/// （`portable <gui_pid>`，隐藏窗口），界面退出它就退出。GUI 自身仍然不提权。
+/// 返回 true = UAC 已接受、后端正在启动；false = 用户拒绝或无权限。
+fn spawn_portable_service() -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let mut exe_w: Vec<u16> = exe.as_os_str().encode_wide().collect();
+    exe_w.push(0);
+    let params = format!("portable {}", std::process::id());
+    let mut params_w: Vec<u16> = params.encode_utf16().collect();
+    params_w.push(0);
+    let h = unsafe {
+        ShellExecuteW(
+            None,
+            windows::core::w!("runas"),
+            PCWSTR(exe_w.as_ptr()),
+            PCWSTR(params_w.as_ptr()),
+            PCWSTR::null(),
+            SW_HIDE,
+        )
+    };
+    (h.0 as isize) > 32
+}
+
 impl Sentinel {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install(&cc.egui_ctx);
@@ -453,6 +482,22 @@ impl Sentinel {
             helper
                 .is_none()
                 .then(|| std::time::Instant::now() + Duration::from_secs(1))
+        };
+        // 便携（绿色）模式：服务没装也没在跑时，用 UAC 拉起自身做一次性后端；界面退出即退出。
+        let portable_notice = if !demo && helper.is_none() {
+            if spawn_portable_service() {
+                Some((
+                    tr("正在以管理员身份启动本地拦截后端…", "Starting the local blocking backend as administrator…").to_string(),
+                    theme::WARN,
+                ))
+            } else {
+                Some((
+                    tr("未取得管理员授权：界面只读，拦截与规则不会生效", "Administrator approval not granted: UI is read-only; blocking and rules will not take effect").to_string(),
+                    theme::DANGER,
+                ))
+            }
+        } else {
+            None
         };
         let snap = if demo {
             let mut s = crate::demo::demo_snapshot();
@@ -555,6 +600,7 @@ impl Sentinel {
                 this.user_picked = true;
             }
         }
+        this.notice = portable_notice;
         this
     }
 

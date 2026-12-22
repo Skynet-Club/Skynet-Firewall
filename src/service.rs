@@ -890,6 +890,48 @@ pub fn run_console() -> Result<(), String> {
     Ok(())
 }
 
+/// 便携（绿色）模式：GUI 通过 UAC 拉起本进程后只服务这一个界面，界面退出即退出；
+/// 不注册服务、不留后台进程、不写任何安装痕迹。
+/// `parent_pid` 是拉起它的 GUI 进程号：GUI 先退出时本进程跟着退出，避免隐藏的提权进程变孤儿。
+pub fn run_portable(parent_pid: Option<u32>) -> Result<(), String> {
+    STOP.store(false, Ordering::SeqCst);
+    if let Some(pid) = parent_pid {
+        watch_parent(pid);
+    }
+    let mut backend = WindowsBackend::new();
+    match create_pipe() {
+        Ok(pipe) => {
+            let connected = match unsafe { ConnectNamedPipe(pipe, None) } {
+                Ok(()) => true,
+                Err(e) => (e.code().0 as u32 & 0xFFFF) == ERROR_PIPE_CONNECTED.0,
+            };
+            if connected {
+                serve_client(pipe, &mut backend);
+                let _ = unsafe { DisconnectNamedPipe(pipe) };
+            }
+            let _ = unsafe { CloseHandle(pipe) };
+        }
+        Err(e) => eprintln!("{e}"),
+    }
+    let _ = backend.release();
+    Ok(())
+}
+
+/// 监听父进程（GUI）句柄：它一退出就结束本进程，实现「关掉界面即全部退出」。
+fn watch_parent(pid: u32) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
+    };
+    std::thread::spawn(move || unsafe {
+        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            WaitForSingleObject(handle, INFINITE);
+            let _ = CloseHandle(handle);
+            std::process::exit(0);
+        }
+    });
+}
+
 /// 普通用户执行 install/uninstall 等命令时，用 UAC 重新拉起自己。
 /// 返回 true = 已经拉起新进程，调用方应退出。
 pub fn ensure_admin_and_rerun(args: &[String]) -> bool {
@@ -964,6 +1006,11 @@ pub fn cli_main() -> i32 {
             println!("{}", crate::tfmt!("前台运行管道服务，Ctrl+C 结束", "Running pipe service in foreground; press Ctrl+C to stop"));
             run_console().map(|()| tr("服务已退出", "Service exited").to_string())
         }
+        Some("portable") => {
+            install_panic_logger();
+            let parent = args.get(1).and_then(|s| s.parse::<u32>().ok());
+            run_portable(parent).map(|()| tr("便携服务已退出", "Portable service exited").to_string())
+        }
         Some("--once") => once(),
         Some("--release") => crate::firewall::release_all().map(|()| {
             tr("WFP 动态会话在进程退出时已自动摘除过滤器；用户意图仍保留在 rules.json", "The WFP dynamic session removed all filters on exit; user intent stays in rules.json").to_string()
@@ -983,7 +1030,7 @@ pub fn cli_main() -> i32 {
         }
         _ => {
             eprintln!(
-                "用法：Skynet-Firewall install|upgrade|uninstall|start|stop|query|run|console\n\
+                "用法：Skynet-Firewall install|upgrade|uninstall|start|stop|query|run|console|portable\n\\
                  \x20     Skynet-Firewall --once | --release | --wfp-selftest [exe]"
             );
             return 2;
