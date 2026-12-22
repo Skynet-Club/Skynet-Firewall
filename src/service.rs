@@ -273,6 +273,14 @@ fn serve_client(pipe: HANDLE, backend: &mut WindowsBackend) {
     let mut sensor_ledger = Some(crate::sensors::SensorLedger::new(
         crate::ledger::default_dir(),
     ));
+    // 传感器要枚举所有用户的 ConsentStore 注册表（~20ms/次），2 秒一刷就够，
+    // 其余帧复用上一份；连接/速率仍按 500ms 实时采样。
+    const SENSOR_TTL: Duration = Duration::from_secs(2);
+    let mut sensors_cache: Option<(
+        Instant,
+        Vec<crate::model::SensorUsage>,
+        Vec<crate::model::SensorDevice>,
+    )> = None;
     let mut privacy = crate::privacy::PrivacyGuard::new(crate::firewall::data_dir());
 
     loop {
@@ -316,7 +324,17 @@ fn serve_client(pipe: HANDLE, backend: &mut WindowsBackend) {
         if cmd_handled || last_send.elapsed() >= Duration::from_millis(500) {
             let mut snap = backend.snapshot(0);
             snap.ts = now_unix();
-            let (sensors, sensor_devices) = crate::sensors::collect(&snap);
+            let need_sensors = sensors_cache
+                .as_ref()
+                .is_none_or(|(at, _, _)| at.elapsed() >= SENSOR_TTL);
+            let (sensors, sensor_devices) = if need_sensors {
+                let (s, d) = crate::sensors::collect(&snap);
+                sensors_cache = Some((Instant::now(), s.clone(), d.clone()));
+                (s, d)
+            } else {
+                let (_, s, d) = sensors_cache.as_ref().unwrap();
+                (s.clone(), d.clone())
+            };
             snap.sensors = sensors;
             snap.sensor_devices = sensor_devices;
             if let Some(sl) = sensor_ledger.as_mut() {

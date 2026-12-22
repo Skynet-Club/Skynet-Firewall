@@ -33,7 +33,7 @@ pub mod windows {
     use std::mem::size_of;
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::os::windows::ffi::OsStrExt;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -101,6 +101,24 @@ pub mod windows {
 
     type EstatsSample = (Instant, HashMap<ConnKey, (u64, u64)>);
 
+    /// 进程元数据缓存：默认 2 秒一刷。Toolhelp 全量快照（~9ms）+ 每 pid 的
+    /// exe/用户/会话查询没必要每 500ms 重做；PID 复用由关闭进程前的 exe 复核兜底。
+    struct MetaCache {
+        at: Instant,
+        table: HashMap<u32, ProcInfo>,
+        pids: HashMap<u32, PidMeta>,
+    }
+
+    struct PidMeta {
+        exe: String,
+        name: String,
+        user: String,
+        session: String,
+        session_id: Option<u32>,
+    }
+
+    const META_TTL: Duration = Duration::from_secs(2);
+
     pub struct WindowsBackend {
         /// 上一轮 ESTATS 采样：时间点 + 每条连接的累计字节。
         prev: Option<EstatsSample>,
@@ -112,6 +130,7 @@ pub mod windows {
         estats_enabled: HashSet<ConnKey>,
         /// 当前进程所属账户，启动后不会变，只查一次。
         me: Option<String>,
+        meta: Option<MetaCache>,
         guard: Guard,
     }
 
@@ -123,6 +142,7 @@ pub mod windows {
                 vendor_cache: HashMap::new(),
                 estats_enabled: HashSet::new(),
                 me: None,
+                meta: None,
                 guard: Guard::new(),
             }
         }
@@ -135,6 +155,7 @@ pub mod windows {
                 vendor_cache: HashMap::new(),
                 estats_enabled: HashSet::new(),
                 me: None,
+                meta: None,
                 guard: Guard::observer(),
             }
         }
@@ -1108,43 +1129,53 @@ pub mod windows {
                 });
             }
 
-            let table = process_table();
             if self.me.is_none() {
                 self.me = Some(user_of(std::process::id()));
             }
+            if self
+                .meta
+                .as_ref()
+                .is_none_or(|m| m.at.elapsed() >= META_TTL)
+            {
+                self.meta = Some(MetaCache {
+                    at: Instant::now(),
+                    table: process_table(),
+                    pids: HashMap::new(),
+                });
+            }
             let me = self.me.clone().unwrap_or_default();
-            let mut exe_cache: HashMap<u32, String> = HashMap::new();
-            let mut user_cache: HashMap<u32, String> = HashMap::new();
-            let mut session_cache: HashMap<u32, String> = HashMap::new();
-            let mut session_id_cache: HashMap<u32, Option<u32>> = HashMap::new();
             let mut apps: HashMap<String, AppNet> = HashMap::new();
 
             for c in &obs {
-                let exe = match exe_cache.get(&c.pid) {
-                    Some(e) => e.clone(),
-                    None => {
-                        let e = full_exe(c.pid).unwrap_or_else(|| {
-                            table
-                                .get(&c.pid)
-                                .map(|p| p.name.clone())
-                                .unwrap_or_else(|| format!("pid {}", c.pid))
-                        });
-                        exe_cache.insert(c.pid, e.clone());
-                        e
-                    }
-                };
-                let name = display_name(&exe);
-                let user = user_cache
-                    .entry(c.pid)
-                    .or_insert_with(|| user_of(c.pid))
-                    .clone();
-                let session = session_cache
-                    .entry(c.pid)
-                    .or_insert_with(|| session_of(c.pid, &table, &name))
-                    .clone();
-                let session_id = *session_id_cache
-                    .entry(c.pid)
-                    .or_insert_with(|| process_session(c.pid));
+                let meta = self.meta.as_mut().expect("meta cache");
+                if !meta.pids.contains_key(&c.pid) {
+                    let exe = full_exe(c.pid).unwrap_or_else(|| {
+                        meta.table
+                            .get(&c.pid)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| format!("pid {}", c.pid))
+                    });
+                    let name = display_name(&exe);
+                    let user = user_of(c.pid);
+                    let session = session_of(c.pid, &meta.table, &name);
+                    let session_id = process_session(c.pid);
+                    meta.pids.insert(
+                        c.pid,
+                        PidMeta {
+                            exe,
+                            name,
+                            user,
+                            session,
+                            session_id,
+                        },
+                    );
+                }
+                let pm = &meta.pids[&c.pid];
+                let exe = pm.exe.clone();
+                let name = pm.name.clone();
+                let user = pm.user.clone();
+                let session = pm.session.clone();
+                let session_id = pm.session_id;
                 let kind = app_kind(&exe, session_id, &user);
                 let key = format!("{exe}#0");
                 let totals = self.totals.entry(key.clone()).or_insert((0, 0));
@@ -1416,4 +1447,40 @@ pub fn open_url(url: &str) {
 /// Windows 没有 uid；应用键统一是 `exe#0`。
 pub fn current_uid() -> u32 {
     0
+}
+
+#[cfg(test)]
+mod snapshot_bench {
+    use super::*;
+
+    /// 采样一帧的成本拆解（release 下跑）。只读观察，不开 WFP。
+    #[test]
+    #[ignore = "opt-in release microbenchmark"]
+    fn bench_snapshot_breakdown() {
+        let mut be = windows::WindowsBackend::new_observer();
+        for _ in 0..3 {
+            let _ = be.snapshot(0);
+        }
+        let n = 20;
+        let t = std::time::Instant::now();
+        let mut snap = crate::model::Snapshot::default();
+        for _ in 0..n {
+            snap = be.snapshot(0);
+        }
+        let snapshot_ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            let _ = crate::sensors::collect(&snap);
+        }
+        let sensors_ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            let _ = serde_json::to_vec(&snap).unwrap();
+        }
+        let serialize_ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        println!(
+            "snapshot={snapshot_ms:.2}ms sensors={sensors_ms:.2}ms serialize={serialize_ms:.2}ms apps={}",
+            snap.apps.len()
+        );
+    }
 }
