@@ -107,7 +107,8 @@ pub(crate) fn proto_switch(ui: &mut Ui, tab: ConnTab, tcp_n: usize, udp_n: usize
 
 /// 终端头部的方向灯按钮：一盏小灯 + 「↑ 上行 / ↓ 下行」。点亮方向是满色、熄灭是灰；
 /// 灯闪不闪看这个方向最近有没有数据。
-pub(crate) fn term_dir_button(ui: &mut Ui, dir: Dir, on: bool, color: Color32, blink: f32, w: f32) -> bool {
+pub(crate) fn term_dir_button(ui: &mut Ui, dir: Dir, on: bool, color: Color32, observed: Option<f32>, w: f32) -> bool {
+    let blink = if on { observed.unwrap_or_default() } else { 0.0 };
     let h = 24.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     let p = ui.painter();
@@ -140,10 +141,7 @@ pub(crate) fn term_dir_button(ui: &mut Ui, dir: Dir, on: bool, color: Color32, b
         StrokeKind::Inside,
     );
 
-    let label = match dir {
-        Dir::Up => "↑ 上行",
-        Dir::Down => "↓ 下行",
-    };
+    let label = rate_label(dir, observed);
     let font = FontId::monospace(10.5);
     let g = p.layout_no_wrap(label.to_owned(), font.clone(), fg);
     let led_r = 2.5;
@@ -166,11 +164,21 @@ pub(crate) fn term_dir_button(ui: &mut Ui, dir: Dir, on: bool, color: Color32, b
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp.on_hover_text(match dir {
-        Dir::Up => "切换显示上行",
-        Dir::Down => "切换显示下行",
+    resp.on_hover_text(match (observed, dir) {
+        (None, _) => "UDP 速率未观测，— 不表示零流量",
+        (_, Dir::Up) => "切换显示上行",
+        (_, Dir::Down) => "切换显示下行",
     })
     .clicked()
+}
+
+fn rate_label(dir: Dir, observed: Option<f32>) -> &'static str {
+    match (dir, observed) {
+        (Dir::Up, None) => "↑ 上行 —",
+        (Dir::Down, None) => "↓ 下行 —",
+        (Dir::Up, Some(_)) => "↑ 上行",
+        (Dir::Down, Some(_)) => "↓ 下行",
+    }
 }
 
 /// 页签按钮：选中态用暗绿底 + 荧光绿字，未选中压成灰。返回是否被点。
@@ -213,6 +221,11 @@ pub(crate) fn conn_parts(c: &Conn) -> (String, String, String, String) {
         c.local_port.to_string()
     };
     let (ip, rport) = split_peer(&c.peer);
+    if c.proto == "udp" && matches!(ip.as_str(), "" | "*" | "0.0.0.0" | "::")
+        && matches!(rport.as_str(), "" | "*" | "0")
+    {
+        return (port, "—".into(), "—".into(), state_label(&c.state).into());
+    }
     // 域名拿到了就显示域名：对人和 agent 来说，IP 都不是「在跟谁说话」。
     let peer = if c.domain.is_empty() { ip } else { c.domain.clone() };
     (port, peer, rport, state_label(&c.state).to_string())
@@ -247,7 +260,71 @@ pub(crate) fn state_label(state: &str) -> &str {
     }
 }
 
-/// 按方向开关取出这条连接用于排序的键：合计 / 上行 / 下行。
+type Endpoint = (String, String, u16, String);
+
+#[derive(Clone, Default)]
+struct TerminalOrder {
+    endpoints: Vec<Endpoint>, // 上次原始枚举顺序；不把状态、域名、速率当身份
+    rows: Vec<usize>,        // 显示顺序 → 当前枚举下标
+}
+
+impl TerminalOrder {
+    fn indices(&mut self, conns: &[Conn]) -> &[usize] {
+        use std::collections::{HashMap, VecDeque};
+        let key = |c: &Conn| (c.proto.clone(), c.local_addr.clone(), c.local_port, c.peer.clone());
+        if self.endpoints.len() == conns.len() && self.endpoints.iter().zip(conns).all(|(k, c)|
+            k.0 == c.proto && k.1 == c.local_addr && k.2 == c.local_port && k.3 == c.peer
+        ) {
+            return &self.rows;
+        }
+        let next: Vec<_> = conns.iter().map(key).collect();
+        let mut positions = HashMap::<&Endpoint, VecDeque<usize>>::new();
+        for (i, k) in next.iter().enumerate() {
+            positions.entry(k).or_default().push_back(i);
+        }
+        let mut used = vec![false; next.len()];
+        let mut rows = Vec::with_capacity(next.len());
+        for &old in &self.rows {
+            if let Some(i) = positions.get_mut(&self.endpoints[old]).and_then(VecDeque::pop_front) {
+                rows.push(i);
+                used[i] = true;
+            }
+        }
+        rows.extend((0..next.len()).filter(|&i| !used[i]));
+        self.endpoints = next;
+        self.rows = rows;
+        &self.rows
+    }
+}
+
+#[derive(Default)]
+pub(super) struct TerminalHistory {
+    apps: std::collections::HashMap<String, TerminalOrder>,
+}
+
+impl TerminalHistory {
+    /// 每条收到的快照都是一次观测；同帧内的断开、重连也不能合并。
+    pub(super) fn observe(&mut self, snap: &crate::model::Snapshot) {
+        let mut previous = std::mem::take(&mut self.apps);
+        for app in &snap.apps {
+            let mut order = previous.remove(&app.key).unwrap_or_default();
+            order.indices(&app.conn_list);
+            self.apps.insert(app.key.clone(), order);
+        }
+    }
+
+    pub(super) fn rows<'a>(&self, app: &'a crate::model::AppNet, demo: bool) -> (Vec<&'a Conn>, Vec<&'a Conn>) {
+        if app.blocked { return Default::default(); }
+        if !demo {
+            if let Some(order) = self.apps.get(&app.key) {
+                return order.rows.iter().map(|&i| &app.conn_list[i]).partition(|c| c.proto == "tcp");
+            }
+        }
+        app.conn_list.iter().partition(|c| c.proto == "tcp")
+    }
+}
+
+/// 方向开关只影响活动着色，不影响行顺序。
 pub(crate) fn conn_metric(c: &Conn, dirs: ConnDirs) -> f64 {
     if dirs.up && dirs.down {
         c.up_bps + c.down_bps
@@ -288,7 +365,7 @@ pub(crate) const TERM_GAP: f32 = 4.0;
 ///
 /// 行色跟这条连接自己的方向走：上行多就是红、下行多就是绿、都没动就是灰。
 /// 一行行的颜色即读得出「谁在上传、谁在下载」，不再靠行尾的速率数字。
-pub(crate) fn conn_row(ui: &mut Ui, c: &Conn) {
+pub(crate) fn conn_row(ui: &mut Ui, c: &Conn, dirs: ConnDirs) {
     let total = ui.available_width();
     // 右三列锚定右缘：状态（70）→ 远端端口（46）→ 对端（弹性），最左是本地端口（54）。
     let state_x = total - STATE_W;
@@ -303,9 +380,9 @@ pub(crate) fn conn_row(ui: &mut Ui, c: &Conn) {
 
     let (port, peer, rport, state) = conn_parts(c);
     // 行色跟着这条连接自己的上下行走向：都没动就退回中性灰。
-    let main = if c.up_bps + c.down_bps < 1.0 {
+    let main = if conn_metric(c, dirs) < 1.0 {
         theme::DIM
-    } else if c.up_bps > c.down_bps {
+    } else if dirs.up && (!dirs.down || c.up_bps > c.down_bps) {
         TERM_UP
     } else {
         TERM_DOWN
@@ -446,6 +523,28 @@ mod tests {
         assert_eq!(split_peer("no-port"), ("no-port".into(), "".into()));
     }
 
+    #[test]
+    fn terminal_keeps_survivors_and_appends_new_or_reopened_endpoints() {
+        let conn = |proto: &str, port| Conn {
+            proto: proto.into(), local_addr: "::1".into(), local_port: port,
+            ..Default::default()
+        };
+        let a = conn("tcp", 1);
+        let b = conn("tcp", 2);
+        let u = conn("udp", 1);
+        let mut updated = a.clone();
+        updated.up_bps = 999.0;
+        updated.state = "CLOSE-WAIT".into();
+        updated.domain = "new.example".into();
+        let mut other_addr = a.clone();
+        other_addr.local_addr = "127.0.0.1".into();
+        let mut order = TerminalOrder::default();
+        assert_eq!(order.indices(&[a.clone(), u.clone(), b.clone()]), &[0, 1, 2]);
+        assert_eq!(order.indices(&[other_addr.clone(), b.clone(), updated, u.clone()]), &[2, 3, 1, 0]);
+        assert_eq!(order.indices(&[other_addr.clone(), b.clone()]), &[1, 0]);
+        assert_eq!(order.indices(&[u, a, b, other_addr]), &[2, 3, 0, 1]);
+    }
+
     /// 有域名就对端列显示域名，没有才显示 IP；远端端口始终从 peer 拆出来。
     #[test]
     fn conn_row_prefers_domain_over_ip() {
@@ -469,9 +568,9 @@ mod tests {
         assert_eq!(peer, "20.205.243.168");
     }
 
-    /// 方向开关决定排序：两盏都亮按合计、只亮上行按上行、只亮下行按下行。
+    /// 方向开关仅选择用于行色的速率。
     #[test]
-    fn conn_dirs_change_sort_order() {
+    fn conn_dirs_select_activity_for_row_color() {
         let mk = |port: u16, up: f64, down: f64| Conn {
             proto: "tcp".into(),
             local_port: port,
@@ -486,17 +585,12 @@ mod tests {
         let b = mk(2000, 10.0, 900.0);
         let c = mk(3000, 400.0, 400.0);
 
-        // 只亮上行：a 在前
         let up_only = ConnDirs { up: true, down: false };
-        let mut v = [a.clone(), b.clone(), c.clone()];
-        v.sort_by(|x, y| conn_metric(y, up_only).total_cmp(&conn_metric(x, up_only)));
-        assert_eq!(v[0].local_port, 1000, "只看上行时上传猛的在前");
+        assert_eq!(conn_metric(&a, up_only), 900.0);
 
-        // 只亮下行：b 在前
         let down_only = ConnDirs { up: false, down: true };
-        let mut v = [a, b, c];
-        v.sort_by(|x, y| conn_metric(y, down_only).total_cmp(&conn_metric(x, down_only)));
-        assert_eq!(v[0].local_port, 2000, "只看下行时下载猛的在前");
+        assert_eq!(conn_metric(&b, down_only), 900.0);
+        assert_eq!(conn_metric(&c, ConnDirs::default()), 800.0);
 
         // 默认两盏都亮
         assert!(ConnDirs::default().up && ConnDirs::default().down, "默认上行下行都亮");
@@ -531,21 +625,26 @@ mod tests {
         );
     }
 
-    /// UDP 的对端是 0.0.0.0:* 这种未连接形态，端口和状态都要正常成形。
     #[test]
-    fn udp_conn_parts_render() {
-        let c = Conn {
-            proto: "udp".into(),
-            local_port: 5353,
-            peer: "0.0.0.0:*".into(),
-            state: "UNCONN".into(),
+    fn udp_unknown_fields_are_dashes_but_demo_peer_is_preserved() {
+        let mut c = Conn {
+            proto: "udp".into(), local_port: 5353, state: "UNCONN".into(),
             ..Default::default()
         };
-        let (port, peer, rport, state) = conn_parts(&c);
-        assert_eq!(port, "5353");
-        assert_eq!(peer, "0.0.0.0");
-        assert_eq!(rport, "*");
-        assert_eq!(state, "未连接");
+        for raw in ["", "0.0.0.0:*", ":::*", "[::]:*"] {
+            c.peer = raw.into();
+            assert_eq!(conn_parts(&c), ("5353".into(), "—".into(), "—".into(), "未连接".into()));
+        }
+        c.peer = "224.0.0.251:5353".into();
+        assert_eq!(conn_parts(&c).1, "224.0.0.251");
+        assert_eq!(conn_parts(&c).2, "5353");
+    }
+
+    #[test]
+    fn udp_rate_hint_marks_missing_measurements_not_idle_traffic() {
+        assert_eq!(rate_label(Dir::Up, None), "↑ 上行 —");
+        assert_eq!(rate_label(Dir::Down, None), "↓ 下行 —");
+        assert_eq!(rate_label(Dir::Up, Some(0.0)), "↑ 上行");
     }
 
     /// 顶栏包数短格式

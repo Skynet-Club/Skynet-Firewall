@@ -4,6 +4,7 @@
 //! 字段：只收 `&Ui` / `&egui::Painter` / 模型引用，把结果（点击、宽度、颜色…）返回给上层。
 
 use super::{Cols, SortBy, BLINK_MS, LAMP_OFF, WAVE_LEN};
+use crate::i18n::{common, kind, sentinel, table, tr};
 use crate::model::AppKind;
 use crate::theme;
 use egui::{
@@ -84,13 +85,13 @@ pub(crate) fn header_row(ui: &mut Ui, cols: Cols, sort: SortBy) -> Option<SortBy
     let mut clicked = None;
 
     for (x, w, label, right, col) in [
-        (cols.name_x, cols.name_w, "进程 / 服务", false, Some(SortBy::Name)),
-        (cols.vendor_x, cols.vendor_w, "厂商", false, None),
-        (cols.user_x, cols.user_w, "用户", false, None),
-        (cols.port_x, cols.port_w, "端口", true, None),
-        (cols.up_x, cols.up_w, "上行", true, None),
-        (cols.down_x, cols.down_w, "下行", true, None),
-        (cols.bw_x, cols.bw_w, "带宽", true, Some(SortBy::Rate)),
+        (cols.name_x, cols.name_w, tr(table::HEADER_PROCESS, "Process / service"), false, Some(SortBy::Name)),
+        (cols.vendor_x, cols.vendor_w, tr(table::HEADER_VENDOR, "Publisher"), false, None),
+        (cols.user_x, cols.user_w, tr(table::HEADER_USER, "User"), false, None),
+        (cols.port_x, cols.port_w, tr(table::HEADER_PORT, "Port"), true, None),
+        (cols.up_x, cols.up_w, tr(table::HEADER_UP, "Up"), true, None),
+        (cols.down_x, cols.down_w, tr(table::HEADER_DOWN, "Down"), true, None),
+        (cols.bw_x, cols.bw_w, tr(table::HEADER_BANDWIDTH, "Traffic"), true, Some(SortBy::Rate)),
     ] {
         let active = col.is_some() && col == Some(sort);
         let color = if active { theme::TEXT } else { theme::FAINT };
@@ -114,7 +115,7 @@ pub(crate) fn header_row(ui: &mut Ui, cols: Cols, sort: SortBy) -> Option<SortBy
                 egui::WidgetInfo::labeled(
                     egui::WidgetType::Button,
                     true,
-                    format!("{label}：按此排序"),
+                    format!("{label} · {}", tr(table::SORT_BY, "Click to sort")),
                 )
             });
             if resp.clicked() {
@@ -131,7 +132,7 @@ pub(crate) fn header_row(ui: &mut Ui, cols: Cols, sort: SortBy) -> Option<SortBy
     ui.painter().text(
         pos2(base + cols.wave_x, y),
         Align2::LEFT_CENTER,
-        "网络占用（近 1 分钟）",
+        tr(table::WAVE_HINT, "Traffic in the last minute"),
         FontId::proportional(11.0),
         theme::FAINT,
     );
@@ -154,17 +155,17 @@ pub(crate) fn sort_mark(p: &egui::Painter, x: f32, y: f32, ascending: bool, colo
 pub(crate) fn kind_style(kind: AppKind) -> (&'static str, Color32, Color32) {
     match kind {
         AppKind::App => (
-            "应用",
+            tr(kind::APP, "App"),
             Color32::from_rgb(0xb8, 0xd8, 0xae),
             Color32::from_rgb(0x8f, 0xc9, 0x9b),
         ),
         AppKind::Service => (
-            "服务",
+            tr(kind::SERVICE, "Service"),
             Color32::from_rgb(0xe0, 0xc2, 0x7c),
             Color32::from_rgb(0xe0, 0xa9, 0x4a),
         ),
         AppKind::System => (
-            "系统",
+            tr(kind::SYSTEM, "System"),
             Color32::from_rgb(0xb6, 0xc6, 0xde),
             Color32::from_rgb(0x91, 0xb6, 0xe2),
         ),
@@ -461,15 +462,6 @@ pub(crate) fn paint_action_icon(p: &egui::Painter, r: Rect, icon: ActionIcon, co
 ///
 /// 不用 `Button` 是因为要把图标和文字当成一组固定间距排版：`Button` 的图文混排
 /// 会各自加 padding，两个按钮的图标位置对不齐。
-/// 两个幽灵动作之间的低对比度竖线。详情卡和右键菜单共用。
-pub(crate) fn action_divider(ui: &mut Ui) {
-    ui.label(
-        RichText::new("|")
-            .size(11.5)
-            .color(theme::FAINT.gamma_multiply(0.45)),
-    );
-}
-
 pub(crate) fn action_button(ui: &mut Ui, icon: ActionIcon, label: &str, fg: Color32, hint: &str) -> bool {
     let font = FontId::proportional(11.5);
     let tw = ui
@@ -609,7 +601,7 @@ pub(crate) fn toggle_switch(ui: &mut Ui, on: &mut bool) -> bool {
         Color32::from_rgb(0xee, 0xf2, 0xee),
     );
     resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *on, "开关")
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *on, tr(common::SWITCH, "Toggle"))
     });
     if resp.clicked() {
         *on = !*on;
@@ -712,14 +704,14 @@ pub(crate) fn sentinel_button(ui: &mut Ui) -> bool {
     p.text(
         pos2(rect.left() + 20.0, rect.center().y),
         Align2::LEFT_CENTER,
-        "哨兵模式",
+        tr(sentinel::MODE, "Sentinel"),
         FontId::proportional(11.5),
         fg,
     );
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp.on_hover_text("进入哨兵模式（不占任务栏，托盘保留入口）")
+    resp.on_hover_text(tr(sentinel::MODE_HINT, "Enter compact mode; reopen from the tray"))
         .clicked()
 }
 

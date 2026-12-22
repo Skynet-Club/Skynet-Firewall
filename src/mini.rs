@@ -1,4 +1,4 @@
-//! 火柴盒形态：同一个窗口缩到 208×88 时画的东西。
+//! 火柴盒形态：同一个窗口缩到 272×132 时画的东西。
 //!
 //! **为什么不用第二个 viewport**（这是踩出来的三个坑）：
 //! - egui + wgpu 在多 viewport 下字体图集会越界，直接 panic
@@ -12,14 +12,15 @@
 //! 这里只负责画。数据由主界面按帧算好交进来，切换动作也由主界面执行。
 
 use egui::{pos2, vec2, Align2, Color32, FontId, Painter, Rect, Stroke, Ui};
+use std::time::{Duration, Instant};
 
 /// 火柴盒尺寸（逻辑像素）。窗口缩到的大小时刻用它。
 pub const W: f32 = 272.0;
 pub const H: f32 = 132.0;
 
-/// 右上角两个图标的尺寸与间距：图钉贴最右缘，展开在它左边。
-const ICON: f32 = 18.0;
-const ICON_GAP: f32 = 4.0;
+/// 右上角两个图标的尺寸与间距：展开贴最右缘，图钉在它左边。
+const ICON: f32 = 22.0;
+const ICON_GAP: f32 = 3.0;
 
 /// Matrix 配色：黑底、磷光绿、等宽字。
 ///
@@ -34,26 +35,35 @@ mod mx {
     /// 次要素（应用名、标签）
     pub const SECONDARY: Color32 = Color32::from_rgb(0x33, 0x93, 0x52);
     /// 上行 / 下行。上行用红（出来的是「我发出去了什么」，最该被注意到），下行用绿。
-    pub const UP: Color32 = Color32::from_rgb(0xff, 0x5f, 0x5f);
+    pub const UP: Color32 = Color32::from_rgb(0xff, 0x7d, 0x6b);
     pub const DOWN: Color32 = Color32::from_rgb(0x00, 0xe0, 0x5a);
     /// 拦截数：整套绿里唯一的警示色
     pub const ALERT: Color32 = Color32::from_rgb(0xff, 0x4d, 0x4d);
     /// 波形区的底：比窗口底色更绿一档，像示波器/雷达的荧光屏
-    pub const WAVE_BG: Color32 = Color32::from_rgb(0x0b, 0x24, 0x12);
-    /// 网格：纯黑，压在深绿上就是雷达盘的刻度
-    pub const GRID: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+    pub const WAVE_BG: Color32 = Color32::from_rgb(0x09, 0x18, 0x0d);
+    /// 8px 的低对比网格，不盖过低流量曲线。
+    pub const GRID: Color32 = Color32::from_rgb(0x0b, 0x20, 0x10);
     /// 上行 / 下行之间的竖分隔线：深绿。
     /// 比盘边（#1b3d24）只亮一点——够看出是分组，又不跳出来抢数字的注意力。
     pub const DIVIDER: Color32 = Color32::from_rgb(0x1c, 0x45, 0x26);
 }
 
 pub use mx::{BG as MINI_BG, BORDER as MINI_BORDER};
+pub const FOOT_COLOR: Color32 = Color32::from_rgb(0x2d, 0x8a, 0x4c);
+
+/// 采样频率因数据源而异；显示实际点数，不把演示、断线或积累中的曲线报成 60s 实况。
+pub fn paint_footer(p: &Painter, rect: Rect, status: &str, tone: Color32, samples: usize) {
+    let label = format!("{status} · {samples} {}", crate::i18n::tr("采样点", "samples"));
+    p.text(rect.left_bottom(), Align2::LEFT_BOTTOM, label, FontId::monospace(9.5), tone);
+}
 
 /// 火柴盒要显示的那几个数。
 #[derive(Clone, Debug, Default)]
 pub struct MiniData {
     pub up_bps: f64,
     pub down_bps: f64,
+    /// 这组速率的到达时间。旧数据不得再触发方向灯。
+    pub sampled_at: Option<Instant>,
     /// 当前最忙的应用名（空 = 没有在传的）
     pub top_name: String,
     pub top_bps: f64,
@@ -67,26 +77,22 @@ pub struct MiniData {
     pub blocked: u64,
 }
 
-/// 第一行两列的固定偏移（相对内容区左边缘）。绘制与测试共用同一组数，
-/// 改这里就等于改「数字在哪」，不会出现测试和实际各说各话。
-pub const SEP_DX: f32 = 106.0;
-pub const DOWN_DX: f32 = SEP_DX + 12.0;
-/// 第一行数字与箭头的字号。比正文小一档才「精致」——原来 16px 在这个 88px 高的窗里像个标题。
-pub const NUM_SIZE: f32 = 13.5;
-const ARROW_SIZE: f32 = 10.5;
+// 列宽与速率无关，最右一格专留给拦截规则数。
+const SEP_DX: f32 = 93.0;
+const DOWN_DX: f32 = 99.0;
+const NUM_SIZE: f32 = 15.5;
 
-/// 图钉占的方块（贴最右缘）。
-pub fn pin_rect(rect: Rect) -> Rect {
+pub fn content_rect(full: Rect) -> Rect {
+    Rect::from_min_max(full.min + vec2(15.0, 9.0), full.max - vec2(15.0, 8.0))
+}
+
+// 画图与点击使用同一组矩形。
+pub fn expand_rect(rect: Rect) -> Rect {
     Rect::from_min_size(pos2(rect.right() - ICON, rect.top()), vec2(ICON, ICON))
 }
 
-/// 展开图标占的方块（图钉左边）。绘制与热区必须用同一个算法，
-/// 差一个像素就「看得到点不着」。
-pub fn expand_rect(rect: Rect) -> Rect {
-    Rect::from_min_size(
-        pos2(rect.right() - ICON * 2.0 - ICON_GAP, rect.top()),
-        vec2(ICON, ICON),
-    )
+pub fn pin_rect(rect: Rect) -> Rect {
+    expand_rect(rect).translate(vec2(-ICON - ICON_GAP, 0.0))
 }
 
 /// 图钉：一条横帽 + 一根针身 + 一个尖。固定中时在帽两端加两道短竖线，
@@ -169,149 +175,70 @@ pub fn paint(
 ) {
     let p = ui.painter();
 
-    // 第一行：上行 / 下行两组数。
-    //
-    // 两组的起点**各自写死**，中间一条竖线分开。原来第二组的 x 是跟着第一组的宽度累加出来的，
-    // 所以「200B」变成「1.8M」时整组会往右窜——两秒就跳一次，读不下去。
-    // 数字本身是左对齐（跟着箭头长），最多 6 个字符（如 999.9K），不会越过竖线。
-    let t = ui.input(|i| i.time);
-    // LOGO + SENTINEL（火柴盒不需要呼吸灯）
+    let left = rect.left();
+    let top = rect.top();
     if let Some(tex) = logo {
-        p.image(
-            tex.id(),
-            Rect::from_min_size(pos2(rect.left(), rect.top() + 1.0), vec2(14.0, 14.0)),
-            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
+        p.image(tex.id(), Rect::from_min_size(pos2(left, top + 3.5), vec2(15.0, 15.0)),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
-    p.text(
-        pos2(rect.left() + 16.0, rect.top() + 2.0),
-        Align2::LEFT_TOP,
-        "Skynet.Club",
-        FontId::monospace(9.0),
-        mx::SECONDARY,
-    );
-    let up_lit = (t * 1.9).fract() < 0.62;
-    let down_lit = (t * 1.45 + 0.3).fract() < 0.62;
-    ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
-    let y1 = rect.top() + 18.0;
-    let sep_x = rect.left() + SEP_DX;
-    let down_x = rect.left() + DOWN_DX;
-    for (x, label, value, color) in [
-        (rect.left(), "↑", d.up_bps, mx::UP),
-        (down_x, "↓", d.down_bps, mx::DOWN),
+    p.text(pos2(left + 21.0, top + 11.0), Align2::LEFT_CENTER,
+        "SENTINEL", FontId::monospace(10.0), mx::SECONDARY);
+
+    let age = d.sampled_at.map(|sampled| sampled.elapsed());
+    let up_level = lamp_level(d.up_bps, age);
+    let down_level = lamp_level(d.down_bps, age);
+    if up_level > 0.0 || down_level > 0.0 {
+        ui.ctx().request_repaint_after(Duration::from_millis(50));
+    }
+    let cy = top + 36.0;
+    for (x, arrow, rate, color, level) in [
+        (left, "↑", d.up_bps, mx::UP, up_level),
+        (left + DOWN_DX, "↓", d.down_bps, mx::DOWN, down_level),
     ] {
-        // 箭头比数字小一档、往下压 1px，跟数字的视觉中线对齐（等宽字体的上下留白不一样）
-        let lit = if label == "↑" { up_lit } else { down_lit };
-        let c = if lit { color } else { color.gamma_multiply(0.22) };
-        p.circle_filled(pos2(x + 3.0, y1 + 8.0), if lit { 2.5 } else { 1.7 }, c);
-        p.text(
-            pos2(x + 9.0, y1 + 1.5),
-            Align2::LEFT_TOP,
-            label,
-            FontId::monospace(ARROW_SIZE),
-            color,
-        );
-        p.text(
-            pos2(x + 20.0, y1),
-            Align2::LEFT_TOP,
-            compact_bps(value),
-            FontId::monospace(NUM_SIZE),
-            mx::PRIMARY,
-        );
+        let (value, unit) = rate_parts(rate);
+        p.circle_filled(pos2(x + 2.0, cy), 1.7 + 0.8 * level, color.gamma_multiply(0.22 + 0.78 * level));
+        p.text(pos2(x + 7.0, cy), Align2::LEFT_CENTER, arrow, FontId::monospace(11.0), color);
+        p.text(pos2(x + 17.0, cy), Align2::LEFT_CENTER, value, FontId::monospace(NUM_SIZE), color);
+        p.text(pos2(x + 66.0, cy + 1.0), Align2::LEFT_CENTER, unit, FontId::monospace(9.5), mx::SECONDARY);
     }
-    // 竖分隔线：只在这两行数字的高度内，不碰下面的内容
-    // 只比数字矮一点：太长就像表格的竖框了
-    p.line_segment(
-        [pos2(sep_x, y1 + 4.5), pos2(sep_x, y1 + 14.0)],
-        Stroke::new(1.0, mx::DIVIDER),
-    );
-    // 拦截数放第一行右端（Demo 的 .mini-blocked 在 mini-metrics 行右对齐）。
-    // 圆+斜杠图标（放大）+ 数值，两者垂直居中对齐。
+    let sep = left + SEP_DX;
+    p.line_segment([pos2(sep, cy - 6.5), pos2(sep, cy + 6.5)], Stroke::new(1.0, mx::DIVIDER));
     if d.blocked > 0 {
-        let num = d.blocked.to_string();
-        let num_w = text_width(&num, 12.0);
-        let icon_s = 9.0; // 圆+斜杠图标（再缩小 25%）
-        let gap = 4.0;
-        let total_w = icon_s + gap + num_w;
-        let x0 = rect.right() - total_w;
-        let cy = y1 + 8.0; // 第一行数值的垂直中心
-        let c = pos2(x0 + icon_s / 2.0, cy);
-        let r = icon_s * 0.42;
-        p.circle_stroke(c, r, Stroke::new(1.7, mx::ALERT));
-        let d = r * 0.68;
-        p.line_segment(
-            [pos2(c.x - d, c.y + d), pos2(c.x + d, c.y - d)],
-            Stroke::new(1.7, mx::ALERT),
-        );
-        p.text(
-            pos2(x0 + icon_s + gap, cy),
-            Align2::LEFT_CENTER,
-            &num,
-            FontId::monospace(12.0),
-            mx::ALERT,
-        );
+        let label = if d.blocked > 999 { "999+".into() } else { d.blocked.to_string() };
+        let count = p.layout_no_wrap(label, FontId::monospace(10.5), mx::ALERT);
+        let width = 20.0 + count.size().x;
+        let badge = Rect::from_min_size(pos2(rect.right() - width, cy - 9.0), vec2(width, 18.0));
+        p.rect_stroke(badge, 3, Stroke::new(1.0, mx::ALERT.gamma_multiply(0.45)), egui::StrokeKind::Inside);
+        let c = pos2(badge.left() + 8.0, cy);
+        p.circle_stroke(c, 3.5, Stroke::new(1.0, mx::ALERT));
+        p.line_segment([c - vec2(2.5, 2.5), c + vec2(2.5, 2.5)], Stroke::new(1.0, mx::ALERT));
+        p.galley(pos2(badge.left() + 15.0, cy - count.size().y / 2.0), count, mx::ALERT);
+        ui.interact(badge, ui.id().with("mini_rule_count"), egui::Sense::hover())
+            .on_hover_text(format!("{}: {}", crate::i18n::tr("拦截规则", "Block rules"), d.blocked));
     }
 
-    // 第二行：最忙的应用 + 它的速率
-    let y2 = rect.top() + 36.0;
-    p.text(
-        pos2(rect.left(), y2),
-        Align2::LEFT_TOP,
-        "最忙",
-        FontId::monospace(9.5),
-        mx::SECONDARY,
-    );
+    let app_y = top + 55.0;
+    let font = FontId::monospace(10.5);
+    let label = p.text(pos2(left, app_y), Align2::LEFT_CENTER, crate::i18n::tr("最忙", "Top"), font.clone(), mx::SECONDARY);
+    let start = label.right() + 7.0;
     if d.top_name.is_empty() || d.top_bps < 1.0 {
-        p.text(
-            pos2(rect.left() + 23.0, y2),
-            Align2::LEFT_TOP,
-            "idle",
-            FontId::monospace(10.0),
-            mx::SECONDARY,
-        );
+        p.text(pos2(start, app_y), Align2::LEFT_CENTER, "idle", font, mx::SECONDARY);
     } else {
+        let (value, unit) = rate_parts(d.top_bps);
         let arrow = if d.top_is_down { "↓" } else { "↑" };
-        let tail = format!("{arrow}{}", compact_bps(d.top_bps));
-        let tail_w = text_width(&tail, 10.0);
-        let name_room = rect.width() - 23.0 - tail_w - 8.0;
-        let name = fit(&d.top_name, name_room, 10.0);
-        p.text(
-            pos2(rect.left() + 23.0, y2),
-            Align2::LEFT_TOP,
-            &name,
-            FontId::monospace(10.0),
-            mx::PRIMARY,
-        );
-        p.text(
-            pos2(rect.right() - tail_w, y2),
-            Align2::LEFT_TOP,
-            &tail,
-            FontId::monospace(10.0),
-            mx::SECONDARY,
-        );
+        let tail = p.text(pos2(rect.right(), app_y), Align2::RIGHT_CENTER,
+            format!("{arrow} {value} {unit}"), font.clone(), mx::SECONDARY);
+        let mut job = egui::text::LayoutJob::simple_singleline(d.top_name.clone(), font, mx::PRIMARY);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((tail.left() - 7.0 - start).max(0.0));
+        let name = p.layout_job(job);
+        p.galley(pos2(start, app_y - name.size().y / 2.0), name, mx::PRIMARY);
     }
 
-    // 第三行：近 60 秒曲线。
-    // 「最忙」与波形之间用一条暗线分开——这条线原来画在窗顶上，位置不对：
-    // 顶上那条是装饰，这里这条是分组，后者才有信息量。
-    let sep_y = rect.top() + 52.0;
-    p.line_segment(
-        [pos2(rect.left(), sep_y), pos2(rect.right(), sep_y)],
-        Stroke::new(1.0, mx::BORDER),
-    );
-    // 曲线与分割线同宽（左右都贴到内容区两端），上行红、下行绿，共用同一个峰值刻度
-    let wave_rect = Rect::from_min_max(
-        pos2(rect.left(), sep_y + 3.0),
-        pos2(rect.right(), rect.bottom() - 1.0),
-    );
-    // 雷达盘：深绿底 + 细密黑网格（每 3px 一格），波形压在最上层。
-    //
-    // 密度是"3×3 的小格"：格子约 3×3 逻辑像素。这是示波器/雷达盘那种细网纹的感觉，
-    // 不再是大格子刻度——格子大了像表格，小了才像屏幕。
-    p.rect_filled(wave_rect, egui::CornerRadius::ZERO, mx::WAVE_BG);
+    let wave_rect = Rect::from_min_size(pos2(left, top + 68.0), vec2(rect.width(), 30.0));
+    p.rect_filled(wave_rect, 2, mx::WAVE_BG);
     let grid = Stroke::new(1.0, mx::GRID);
-    let step = 3.0;
+    let step = 8.0;
+
     let mut x = wave_rect.left() + step;
     while x < wave_rect.right() - 0.5 {
         p.line_segment(
@@ -336,14 +263,12 @@ pub fn paint(
         egui::StrokeKind::Inside,
     );
 
-    // 波形在盘内再缩一圈：3px 在 2x 屏上只有 6 物理像素，看着仍然像贴着盘边，
-    // 所以放大到 6px（12 物理像素），谷值和峰值都能跟盘边明显分开。
-    // 注意这里缩的是**网纹盘**的边，不是小窗口的边框——盘本身离窗体边还有 9px 内容边距。
-    let plot = wave_rect.shrink(6.0);
+    let plot = wave_rect.shrink2(vec2(4.0, 3.0));
+
     sparkline(p, plot, &d.wave_down, mx::DOWN);
     sparkline(p, plot, &d.wave_up, mx::UP);
 
-    // 右上角两个图标：左「弹回大窗」、右「钉住置顶」
+    // 右上角两个图标：左图钉、右展开。
     paint_expand(
         p,
         expand_rect(rect),
@@ -398,44 +323,17 @@ fn sparkline(p: &Painter, rect: Rect, wave: &[f32], color: egui::Color32) {
     }
 }
 
-/// 紧凑速率，火柴盒里容不下 "1.2 MB/s"。
-pub fn compact_bps(v: f64) -> String {
-    let v = v.max(0.0);
-    if v < 1000.0 {
-        format!("{v:.0}B")
-    } else if v < 1_000_000.0 {
-        format!("{:.1}K", v / 1000.0)
-    } else if v < 1_000_000_000.0 {
-        format!("{:.1}M", v / 1_000_000.0)
-    } else {
-        format!("{:.2}G", v / 1e9)
-    }
-}
-
-/// 文本宽度估算：ASCII 0.55×字号、其它（中文）1.0×字号。
-pub fn text_width(s: &str, size: f32) -> f32 {
-    s.chars()
-        .map(|c| if c.is_ascii() { 0.55 } else { 1.0 } * size)
-        .sum()
-}
-
-/// 按像素宽度截断，超出补 `..`（不用全角省略号，定宽列里会错位）。
-pub fn fit(s: &str, max_w: f32, size: f32) -> String {
-    if text_width(s, size) <= max_w {
-        return s.to_string();
-    }
-    let mut out = String::new();
-    let mut w = 0.0;
-    for c in s.chars() {
-        let cw = if c.is_ascii() { 0.55 } else { 1.0 } * size;
-        if w + cw > max_w - text_width("..", size) {
-            break;
+/// 格式化真实的字节速率；单位单列绘制，接近进位处也不撑宽列。
+fn rate_parts(v: f64) -> (String, &'static str) {
+    let mut n = v.max(0.0);
+    for unit in ["B/s", "KB/s", "MB/s", "GB/s", "TB/s", "PB/s", "EB/s"] {
+        if n < 999.95 {
+            let value = if unit == "B/s" { format!("{n:.0}") } else { format!("{n:.1}") };
+            return (value, unit);
         }
-        out.push(c);
-        w += cw;
+        n /= 1000.0;
     }
-    out.push_str("..");
-    out
+    (format!("{v:.0e}"), "B/s")
 }
 
 /// 上下行**共用**一个峰值归一化。
@@ -455,34 +353,133 @@ pub fn normalize_pair(up: &[f64], down: &[f64]) -> (Vec<f32>, Vec<f32>) {
     (f(up), f(down))
 }
 
+fn lamp_level(rate: f64, age: Option<Duration>) -> f32 {
+    const PULSE: Duration = Duration::from_millis(250);
+    match age {
+        Some(age) if rate >= 1.0 && age < PULSE => 1.0 - age.as_secs_f32() / PULSE.as_secs_f32(),
+        _ => 0.0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn compact_numbers_stay_short() {
-        assert_eq!(compact_bps(0.0), "0B");
-        assert_eq!(compact_bps(999.0), "999B");
-        assert_eq!(compact_bps(1234.0), "1.2K");
-        assert_eq!(compact_bps(1_500_000.0), "1.5M");
-        assert_eq!(compact_bps(2.5e9), "2.50G");
-        // 负数（理论上不该有）不能画出 "-0.0K" 这种
-        assert_eq!(compact_bps(-5.0), "0B");
+    fn rendered_rows_leave_room_for_real_units_badge_and_footer() {
+        let ctx = egui::Context::default();
+        let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(W, H));
+        let rect = content_rect(full);
+        let data = MiniData {
+            up_bps: 999_900.0, down_bps: 95.0e9, top_bps: 95.0e9,
+            blocked: u64::MAX, top_name: "very_long_进程_name.exe".repeat(10),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            paint(ui, rect, &data, false, false, false, None);
+            paint_footer(ui.painter(), rect, "Connecting · Stale", FOOT_COLOR, 120);
+        });
+        out.textures_delta.clear();
+        let mut texts = Vec::new();
+        let mut chart = None;
+        for s in &out.shapes {
+            match &s.shape {
+                egui::Shape::Rect(r) if r.fill == mx::WAVE_BG => chart = Some(r.rect),
+                egui::Shape::Text(t) => texts.push((t.galley.text(), t.visual_bounding_rect())),
+                _ => {}
+            }
+        }
+        let chart = chart.unwrap();
+        assert_eq!(chart.height(), 30.0, "chart should not consume the footer");
+        assert!(rect.bottom() - chart.bottom() >= 15.0);
+        let footer = texts.iter().find(|(s, _)| s.starts_with("Connecting · Stale · 120")).unwrap().1;
+        assert!(chart.bottom() + 3.0 <= footer.top() && footer.right() <= rect.right());
+        assert!(texts.iter().any(|(s, _)| *s == "KB/s"));
+        assert!(texts.iter().any(|(s, _)| *s == "GB/s"));
+        for (i, (label, r)) in texts.iter().enumerate() {
+            assert!(full.contains_rect(*r), "{label}: {r:?}");
+            for (other, q) in &texts[i+1..] {
+                assert!(!r.intersects(*q), "{label} overlaps {other}: {r:?} / {q:?}");
+            }
+        }
     }
 
     #[test]
-    fn long_names_are_cut_with_ascii_dots() {
-        let got = fit("very-long-application-name-here", 60.0, 10.0);
-        assert!(got.ends_with(".."), "要留省略号：{got}");
-        assert!(text_width(&got, 10.0) <= 60.0, "截完不能超宽：{got}");
-        // 中文按一个字一个字号，不能被当成 ASCII 少算
-        let got = fit("微信开发者工具后台常驻进程", 40.0, 10.0);
-        assert!(text_width(&got, 10.0) <= 40.0, "中文截断要按字宽：{got}");
+    fn columns_stay_fixed_and_only_overlong_names_are_elided() {
+        let ctx = egui::Context::default();
+        let rect = content_rect(Rect::from_min_size(pos2(0.0, 0.0), vec2(W, H)));
+        let mut positions = Vec::new();
+        for (name, rate, long) in [("a.exe".into(), 1.0, false), ("后台常驻进程".repeat(20), 999_900.0, true)] {
+            let data = MiniData { top_name: name, top_bps: rate, up_bps: rate, down_bps: rate, ..Default::default() };
+            let mut out = ctx.run_ui(Default::default(), |ui| paint(ui, rect, &data, false, false, false, None));
+            out.textures_delta.clear();
+            let mut row = Vec::new();
+            let mut name_found = false;
+            let (value, unit) = rate_parts(rate);
+            for shape in &out.shapes {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    if t.galley.text() == data.top_name {
+                        assert_eq!(t.galley.elided, long);
+                        name_found = true;
+                    } else if t.galley.text() == value || t.galley.text() == unit {
+                        row.push(t.pos.x);
+                    }
+                }
+            }
+            assert!(name_found);
+            assert_eq!(row.len(), 4);
+            positions.push(row);
+        }
+        assert_eq!(positions[0], positions[1]);
     }
 
     #[test]
-    fn short_names_are_untouched() {
-        assert_eq!(fit("chrome", 200.0, 10.0), "chrome");
+    fn idle_traffic_lamps_stay_dim() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ui| {
+                let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(W, H));
+                let data = MiniData {
+                    up_bps: 0.8,
+                    ..Default::default()
+                };
+                paint(ui, rect, &data, false, false, false, None);
+            },
+        );
+        let lamps: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Circle(c) if c.radius < 3.0 => Some(c.fill),
+                _ => None,
+            })
+            .collect();
+        out.textures_delta.clear();
+        assert_eq!(
+            lamps,
+            [mx::UP.gamma_multiply(0.22), mx::DOWN.gamma_multiply(0.22)]
+        );
+    }
+
+    #[test]
+    fn traffic_lamp_fades_after_each_sample_without_retriggering() {
+        assert_eq!(lamp_level(0.99, Some(Duration::ZERO)), 0.0);
+        assert_eq!(lamp_level(1.0, Some(Duration::ZERO)), 1.0);
+        assert_eq!(lamp_level(1.0, Some(Duration::from_millis(125))), 0.5);
+        assert_eq!(lamp_level(1.0, Some(Duration::from_millis(250))), 0.0);
+        assert_eq!(lamp_level(1.0, None), 0.0);
+    }
+
+    #[test]
+    fn byte_rates_carry_their_scale_and_time_unit() {
+        for (v, number, unit) in [(0.0, "0", "B/s"), (-1.0, "0", "B/s"),
+            (1234.0, "1.2", "KB/s"), (999_990.0, "1.0", "MB/s"), (2.5e9, "2.5", "GB/s")] {
+            assert_eq!(rate_parts(v), (number.to_string(), unit));
+        }
     }
 
     #[test]
@@ -499,36 +496,20 @@ mod tests {
         assert_eq!((u, d), (vec![1.0], vec![0.0]));
     }
 
-    /// 两列位置是常量，不随数值宽度变化——「数字窜动」的反面就是这条断言。
-    #[test]
-    #[allow(clippy::assertions_on_constants)]
-    fn value_columns_ignore_the_number_width() {
-        // 最长会出现的数值（"999.9K" 六个字符）加上箭头，必须还在竖线左边
-        for v in [0.0, 999.0, 1234.0, 999_900.0, 9_900_000.0] {
-            let w = 11.0 + text_width(&compact_bps(v), NUM_SIZE);
-            assert!(
-                w < SEP_DX,
-                "{v} 的显示宽度 {w} 越过了竖线 {SEP_DX}，两列会打架"
-            );
-        }
-        // 下行从竖线右边 9px 起，也不依赖上行的宽度
-        const {
-            assert!(DOWN_DX > SEP_DX + 6.0, "竖线与下行要留出可辨认的间距");
-        }
-    }
+
 
     /// 展开图标的热区必须整个落在窗口内，否则用户点不到那一角。
     #[test]
     fn both_icon_hotspots_sit_inside_the_box() {
-        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(W, H)).shrink(9.0);
+        let rect = content_rect(Rect::from_min_size(pos2(0.0, 0.0), vec2(W, H)));
+        assert_eq!((rect.left(), W - rect.right()), (15.0, 15.0));
         let e = expand_rect(rect);
         let p = pin_rect(rect);
         assert!(rect.contains_rect(e), "展开图标跑到内容区外了：{e:?}");
         assert!(rect.contains_rect(p), "图钉跑到内容区外了：{p:?}");
-        assert!(e.width() >= 16.0 && p.width() >= 16.0, "热区太小不好点");
+        assert!([e, p].iter().all(|r| r.width() >= 22.0 && r.height() >= 22.0), "热区太小不好点");
         // 两个不能重叠，否则点击会串
         assert!(!e.intersects(p), "展开与图钉的热区重叠了：{e:?} / {p:?}");
-        // 图钉必须比展开更靠右
-        assert!(p.left() >= e.right(), "图钉应该在展开图标的右边");
+        assert!(e.left() >= p.right(), "原型从左至右为图钉、展开");
     }
 }

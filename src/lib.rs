@@ -15,6 +15,7 @@ pub mod app;
 pub mod client;
 pub mod demo;
 pub mod firewall;
+pub mod i18n;
 pub mod icons;
 pub mod ledger;
 pub mod mini;

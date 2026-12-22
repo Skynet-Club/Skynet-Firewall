@@ -1,6 +1,6 @@
 //! GUI → 服务 的命名管道客户端。
 //!
-//! 协议与原来的 stdin/stdout 完全一致：服务每秒写一行 JSON 快照，
+//! 协议与原来的 stdin/stdout 完全一致：服务每次采样写一行 JSON 快照，
 //! GUI 写一行 JSON 命令。GUI 不再自己起提权进程。
 
 use crate::model::Cmd;
@@ -30,7 +30,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 /// 连服务。服务没安装/没启动时返回错误，调用方按退避重试。
-pub fn connect() -> Result<Link, String> {
+pub fn connect(wake: impl Fn() + Send + 'static) -> Result<Link, String> {
     let name = wide(PIPE_NAME);
     let handle = unsafe {
         CreateFileW(
@@ -67,26 +67,63 @@ pub fn connect() -> Result<Link, String> {
     let reader = unsafe { File::from_raw_handle(handle.0) };
     let writer = unsafe { File::from_raw_handle(write_raw.0) };
 
+    Ok(Link {
+        writer,
+        rx: read_snapshots(BufReader::new(reader), wake),
+    })
+}
+
+fn read_snapshots(
+    reader: impl BufRead + Send + 'static,
+    wake: impl Fn() + Send + 'static,
+) -> Receiver<String> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
-        let reader = BufReader::new(reader);
         for line in reader.lines() {
             match line {
                 Ok(l) => {
                     if tx.send(l).is_err() {
-                        break;
+                        return;
                     }
+                    wake();
                 }
                 Err(_) => break,
             }
         }
+        // 先关闭发送端：若 UI 立即醒来，也能看到 Disconnected，而不是 Empty。
+        drop(tx);
+        wake();
     });
 
-    Ok(Link { writer, rx })
+    rx
 }
 
 pub fn send(writer: &mut File, cmd: &Cmd) -> Result<(), String> {
     let line = serde_json::to_string(cmd).map_err(|e| e.to_string())?;
     writeln!(writer, "{line}").map_err(|e| format!("给服务发命令失败：{e}"))?;
     writer.flush().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::Cursor, sync::mpsc::TryRecvError, time::Duration};
+
+    #[test]
+    fn reader_wakes_for_each_line_and_disconnect() {
+        let (wakes, wake_rx) = channel();
+        let rx = read_snapshots(Cursor::new(b"first\nsecond\n"), move || {
+            let _ = wakes.send(());
+        });
+        for expected in ["first", "second"] {
+            wake_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("快照入队应唤醒 GUI");
+            assert_eq!(rx.try_recv().unwrap(), expected);
+        }
+        wake_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("断线应唤醒 GUI");
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+    }
 }

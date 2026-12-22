@@ -3,6 +3,7 @@
 //! 排版纪律（跟机库一致）：所有列定宽、数字右对齐、等宽字体。数值从 9 B/s 涨到
 //! 900 MB/s 时列不能动——否则整张表每秒都在抖，看着累还容易点错。
 
+use crate::i18n::tr;
 use crate::icons::{extract_exe_icon, load_app_icon};
 use crate::model::{human_bytes, human_rate, AppNet, Cmd, Conn, Snapshot};
 use crate::theme;
@@ -13,13 +14,16 @@ use egui::{
 use std::collections::HashMap;
 use std::fs::File;
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::platform::placement::Placement;
 mod widgets;
 mod term;
 mod sensors_ui;
+mod rule_ui;
 
 use self::sensors_ui::*;
+use self::rule_ui::{intent_switch, rule_actions, rule_status, RuleAction};
 use self::term::*;
 use self::widgets::*;
 
@@ -233,9 +237,23 @@ fn layout_cols(avail: f32) -> Cols {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Feed {
+    Demo,
+    Connecting,
+    Disconnected,
+    ReadOnly,
+    Live,
+}
+
 pub struct Sentinel {
     helper: Option<Helper>,
+    feed: Feed,
     snap: Snapshot,
+    /// 发给服务的拦截意图，仅覆盖开关显示；快照始终由服务写入。
+    pending_rules: HashMap<String, bool>,
+    /// 最后一次采样时刻；断线保留快照，但不当作实时数据。
+    sampled_at: Option<Instant>,
     /// 当前主视图：网络页 / 传感器页
     view: ViewKind,
     /// 每应用的上行/长连接界面偏好（Demo 对齐：允许上传、上行限速、长连接开关）
@@ -243,7 +261,7 @@ pub struct Sentinel {
     last_prompt_id: Option<u64>,
     waves: HashMap<String, Wave>,
     selected: Option<String>,
-    status: String,
+    link_error: Option<String>,
     /// 详情卡是否展开。右上角的叉关掉它，列表就占满整宽。
     detail_open: bool,
     /// 「关闭进程」的二次确认：(应用 key, 到期时刻)。3 秒内不再点就失效。
@@ -280,6 +298,7 @@ pub struct Sentinel {
     total: Wave,
     /// 连接区当前页签（tcp / udp）。
     conn_tab: ConnTab,
+    terminal_history: TerminalHistory,
     /// 托盘菜单发来的命令。None = 没有托盘（桌面不支持 SNI / Shell_NotifyIcon）。
     tray: Option<crate::tray::Tray>,
     /// 真的要退出（来自托盘菜单）。关窗口默认只是收到托盘。
@@ -306,9 +325,6 @@ pub struct Sentinel {
     /// 上行灯 / 下行灯最近一次「看到数据」的时刻。None = 这段时间没动过。
     up_blink: Option<std::time::Instant>,
     down_blink: Option<std::time::Instant>,
-    /// 用户最近一次交互（点开关/发命令）的时刻。之后一小段时间内提高重绘频率，
-    /// 让 UI 立刻跟手，而不是等 1 秒的闲时重绘。
-    interact_at: Option<std::time::Instant>,
     /// 演示模式下波形滚动的下一个节拍：到点就推进一帧，模拟真实流量。
     demo_wave_at: Option<std::time::Instant>,
     /// 演示模式下推灯的下一个节拍（1 秒一次，跟真实快照节奏一致）。
@@ -328,7 +344,7 @@ pub struct Sentinel {
     mini_pinned: bool,
     /// 火柴盒自己维护的窗口位置。X11 下 `outer_rect` 不会随窗口移动实时更新，
     /// 光靠它算位移会拖不动/乱跳，所以位置由我们记着。
-    mini_pos: Option<egui::Pos2>,
+    placement: Placement,
     /// 上一帧按下了拖动，这一帧发 StartDrag。
     /// 为什么要隔一帧：egui-winit 处理 `StartDrag` 时有 `window.has_focus()` 前提，
     /// 而图钉（置顶）打开后窗口往往不在焦点上；先发 `Focus`，下一帧它才真的开始拖。
@@ -386,8 +402,9 @@ struct Helper {
 }
 
 impl Helper {
-    fn connect() -> Result<Self, String> {
-        let link = crate::client::connect()?;
+    fn connect(ctx: &egui::Context) -> Result<Self, String> {
+        let ctx = ctx.clone();
+        let link = crate::client::connect(move || ctx.request_repaint())?;
         Ok(Self {
             writer: link.writer,
             rx: link.rx,
@@ -415,12 +432,12 @@ impl Sentinel {
         let demo = std::env::var("FWMON_DEMO").ok().as_deref() == Some("1");
         // FWMON_DEMO_NOMODAL=1：和 Demo 的 ?modal=0 一样，压掉授权弹窗（截图网络页基线用）。
         let demo_nomodal = std::env::var("FWMON_DEMO_NOMODAL").ok().as_deref() == Some("1");
-        let (helper, status) = if demo {
-            (None, "演示数据".to_string())
+        let (helper, feed, link_error) = if demo {
+            (None, Feed::Demo, None)
         } else {
-            match Helper::connect() {
-                Ok(h) => (Some(h), "正在连接服务…".to_string()),
-                Err(e) => (None, e),
+            match Helper::connect(&cc.egui_ctx) {
+                Ok(h) => (Some(h), Feed::Connecting, None),
+                Err(e) => (None, Feed::Disconnected, Some(e)),
             }
         };
         // 服务没装/没启动时，界面自己按退避重试，不能只靠用户点「重连」。
@@ -448,13 +465,17 @@ impl Sentinel {
         let mut this = Self {
             pinned,
             helper,
+            feed,
             snap,
+            pending_rules: HashMap::new(),
+            sampled_at: demo.then(Instant::now),
+            terminal_history: TerminalHistory::default(),
             view: start_view,
             priv_ui: HashMap::new(),
             last_prompt_id: None,
             waves: HashMap::new(),
             selected: None,
-            status,
+            link_error,
             detail_open: true,
             kill_confirm: None,
             reconnect_at,
@@ -493,7 +514,6 @@ impl Sentinel {
             app_icons: HashMap::new(),
             up_blink: None,
             down_blink: None,
-            interact_at: None,
             demo_wave_at: None,
             demo_blink_at: None,
             demo_term_at: None,
@@ -506,7 +526,7 @@ impl Sentinel {
             big_size: None,
             big_outer: None,
             mini_pinned: true,
-            mini_pos: None,
+            placement: Placement::default(),
             mini_drag_pending: false,
             mini_chrome_applied: false,
         };
@@ -535,15 +555,21 @@ impl Sentinel {
     /// 测试用：不连采集器，直接塞一份快照进来跑帧。
     #[cfg(test)]
     pub(crate) fn for_test(snap: Snapshot) -> Self {
+        let mut terminal_history = TerminalHistory::default();
+        terminal_history.observe(&snap);
         Self {
+            terminal_history,
             helper: None,
+            feed: Feed::Disconnected,
             snap,
+            pending_rules: HashMap::new(),
+            sampled_at: None,
             view: ViewKind::Network,
             priv_ui: HashMap::new(),
             last_prompt_id: None,
             waves: HashMap::new(),
             selected: None,
-            status: String::new(),
+            link_error: None,
             detail_open: true,
             kill_confirm: None,
             reconnect_at: None,
@@ -575,7 +601,6 @@ impl Sentinel {
             app_icons: HashMap::new(),
             up_blink: None,
             down_blink: None,
-            interact_at: None,
             demo_wave_at: None,
             demo_blink_at: None,
             demo_term_at: None,
@@ -586,7 +611,7 @@ impl Sentinel {
             big_size: None,
             big_outer: None,
             mini_pinned: true,
-            mini_pos: None,
+            placement: Placement::default(),
             mini_drag_pending: false,
             mini_chrome_applied: false,
         }
@@ -631,6 +656,10 @@ impl Sentinel {
         crate::mini::MiniData {
             up_bps: up_now,
             down_bps: down_now,
+            sampled_at: match self.feed {
+                Feed::Live | Feed::ReadOnly | Feed::Demo => self.sampled_at,
+                Feed::Connecting | Feed::Disconnected => None,
+            },
             top_name: top.map(|a| a.name.clone()).unwrap_or_default(),
             top_bps: top.map(|a| a.bps()).unwrap_or(0.0),
             top_is_down: top.map(|a| a.down_bps >= a.up_bps).unwrap_or(true),
@@ -652,6 +681,7 @@ impl Sentinel {
             return;
         }
         let outer = ctx.input(|i| i.viewport().outer_rect);
+        self.placement.enter(ctx.zoom_factor());
         self.big_outer = outer;
         self.big_size = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
         self.mini_mode = true;
@@ -674,28 +704,6 @@ impl Sentinel {
             crate::mini::W,
             crate::mini::H,
         )));
-        // 缩完直接贴系统工作区的右下角，而不是跟着原大窗的位置。
-        // 工作区排除了任务栏；留 12px 呼吸位，和详情卡的内边距同一套节奏。
-        const EDGE: f32 = 12.0;
-        let target = match crate::platform::work_area_bottom_right() {
-            Some((right, bottom)) => egui::pos2(
-                right - crate::mini::W - EDGE,
-                bottom - crate::mini::H - EDGE,
-            ),
-            None => {
-                // API 失败时退回 egui 报的显示器尺寸，不原地缩小。
-                let mon = ctx.input(|i| {
-                    i.viewport()
-                        .monitor_size
-                        .unwrap_or_else(|| egui::vec2(1920.0, 1080.0))
-                });
-                eprintln!("收进火柴盒：拿不到系统工作区，按显示器右下角兜底");
-                egui::pos2(mon.x - crate::mini::W - EDGE, mon.y - crate::mini::H - EDGE)
-            }
-        };
-        eprintln!("收进火柴盒：挪到 ({}, {})", target.x, target.y);
-        self.mini_pos = Some(target);
-        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(target));
         if self.mini_pinned {
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                 egui::WindowLevel::AlwaysOnTop,
@@ -721,7 +729,7 @@ impl Sentinel {
         )));
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         // 弹回原位：小窗贴着右下角，不同时挪回去会变成「大窗出现在右下角」
-        if let Some(r) = self.big_outer {
+        if let (None, Some(r)) = (self.placement.leave(), self.big_outer) {
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(r.min));
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -741,13 +749,12 @@ impl Sentinel {
         let data = self.mini_data();
         let mut back = false;
         let mut drag_pending = false;
-        let mut moved_to: Option<egui::Pos2> = None;
         egui::CentralPanel::no_frame()
             // 火柴盒不要外框：整块就是内容，深色底直接贴到窗口边。
             .frame(Frame::NONE.fill(crate::mini::MINI_BG))
             .show(ui, |ui| {
                 let full = ui.max_rect();
-                let rect = full.shrink(9.0);
+                let rect = crate::mini::content_rect(full);
                 // 无边框小窗没有标题栏，整块都可拖
                 let drag = ui.interact(
                     full,
@@ -785,10 +792,6 @@ impl Sentinel {
                         "拖动结束，窗口位置 {:?}",
                         ui.ctx().input(|i| i.viewport().outer_rect).map(|r| r.min)
                     );
-                    // 记下系统挪到的位置，下次进入火柴盒前做基准
-                    if let Some(r) = ui.ctx().input(|i| i.viewport().outer_rect) {
-                        moved_to = Some(r.min);
-                    }
                 }
                 let exp = ui.interact(
                     crate::mini::expand_rect(rect),
@@ -840,12 +843,19 @@ impl Sentinel {
                     self.mini_pinned,
                     self.icon_tex.as_ref(),
                 );
+                let (status, tone) = match self.feed {
+                    Feed::Demo => (tr("演示", "Demo"), theme::DIM),
+                    Feed::Connecting if self.sampled_at.is_some() => (tr("连接中 · 旧数据", "Connecting · Stale"), theme::WARN),
+                    Feed::Connecting => (tr("连接中", "Connecting"), theme::WARN),
+                    Feed::Disconnected if self.sampled_at.is_some() => (tr("断线 · 旧数据", "Offline · Stale"), theme::DANGER),
+                    Feed::Disconnected => (tr("未连接", "Offline"), theme::DANGER),
+                    Feed::ReadOnly => (tr("只读", "Read-only"), theme::WARN),
+                    Feed::Live => ("LIVE", crate::mini::FOOT_COLOR),
+                };
+                crate::mini::paint_footer(ui.painter(), rect, status, tone, data.wave_up.len());
             });
         if drag_pending {
             self.mini_drag_pending = true;
-        }
-        if let Some(p) = moved_to {
-            self.mini_pos = Some(p);
         }
         if back {
             self.leave_mini(&ctx);
@@ -871,6 +881,7 @@ impl Sentinel {
             return;
         };
         crate::platform::set_mini_window_chrome(hwnd, self.mini_mode);
+        self.placement.finish();
         self.mini_chrome_applied = self.mini_mode;
     }
 
@@ -928,19 +939,54 @@ impl Sentinel {
 
     /// 真退出：断开与服务的连接。服务继续跑，拦截规则保持生效。
     fn shutdown(&mut self) {
-        if let Some(h) = self.helper.as_mut() {
+        self.quitting = true;
+        if let Some(mut h) = self.helper.take() {
             let _ = h.send(&Cmd::Quit);
+        }
+    }
+
+    fn drive_qa(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        if self.qa_quit_at.is_some_and(|at| now >= at) {
+            self.qa_quit_at = None;
+            self.quit_from_tray(ctx);
+            return;
+        }
+        if self.qa_box_at.is_some_and(|at| now >= at) {
+            self.qa_box_at = None;
+            eprintln!("QA：到点收成火柴盒形态");
+            self.enter_mini(ctx);
+            if std::env::var("FWMON_QA_KEEP").is_err() {
+                self.qa_back_at = Some(now + Duration::from_secs(4));
+            }
+        }
+        if self.qa_back_at.is_some_and(|at| now >= at) {
+            self.qa_back_at = None;
+            eprintln!("QA：到点自动切回大窗");
+            self.leave_mini(ctx);
+        }
+        if self.qa_hide_at.is_some_and(|at| now >= at) {
+            self.qa_hide_at = None;
+            self.drop_ui_for_background();
+            hide_to_tray(ctx);
+            eprintln!("QA: 已收窗口（Wayland 下是最小化）");
+        }
+        // 截图事件需由可见帧消费；其它 QA 操作在收进托盘后仍能按期执行。
+        for at in [self.qa_box_at, self.qa_back_at, self.qa_hide_at, self.qa_quit_at, self.qa_shot_at]
+            .into_iter()
+            .flatten()
+            .filter(|at| *at > now)
+        {
+            ctx.request_repaint_after(at.saturating_duration_since(now));
         }
     }
 
     pub fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        self.pump(&ctx);
         self.expire_blink();
-        self.try_reconnect();
         // 演示模式没有真实快照，就按 1 秒节奏推一次灯，让灯跟着 demo 数据的
         // 连接流量走（跟真实模式同一套 update_blink：有流量的方向才亮）。
-        if self.helper.is_none() && self.snap.privileged {
+        if self.feed == Feed::Demo {
             let now = std::time::Instant::now();
             if self.demo_blink_at.is_none_or(|at| now >= at) {
                 self.demo_blink_at = Some(now + Duration::from_secs(1));
@@ -948,16 +994,17 @@ impl Sentinel {
             }
         }
         // 演示模式波形滚动：每 400ms 推一帧，模拟真实流量的走带（否则图是死的）。
-        if self.helper.is_none() && self.snap.privileged {
+        if self.feed == Feed::Demo {
             let now = std::time::Instant::now();
             if self.demo_wave_at.is_none_or(|at| now >= at) {
                 self.demo_wave_at = Some(now + Duration::from_millis(400));
                 self.demo_push_wave();
+                self.sampled_at = Some(now);
             }
         }
         // 演示模式终端滚动：每 900ms 给选中应用加一条新连接（封顶 8 条），
         // 模拟 Demo 的 startTermSim，有数据就一直滚、不停滞。
-        if self.helper.is_none() && self.snap.privileged {
+        if self.feed == Feed::Demo {
             let now = std::time::Instant::now();
             if self.demo_term_at.is_none_or(|at| now >= at) {
                 self.demo_term_at = Some(now + Duration::from_millis(900));
@@ -974,22 +1021,17 @@ impl Sentinel {
                 }
             } else if self.qa_shot_at.is_none_or(|at| std::time::Instant::now() >= at) {
                 self.qa_shot_requested = true;
+                self.qa_shot_at = None;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
             }
         }
-        // QA：到点走托盘「退出」的同一条路径，用来量退出耗时、抓卡住的栈
-        if let Some(at) = self.qa_quit_at {
-            if std::time::Instant::now() >= at {
-                self.qa_quit_at = None;
-                self.quit_from_tray(&ctx);
-            }
-        }
-        // QA：到点自动切回，验证「火柴盒 → 大窗」这条路径
-        if let Some(at) = self.qa_back_at {
-            if std::time::Instant::now() >= at {
-                self.qa_back_at = None;
-                eprintln!("QA：到点自动切回大窗");
-                self.leave_mini(&ctx);
+        // 演示节拍也供小窗使用；真实快照则由管道读线程叫醒。
+        if self.feed == Feed::Demo {
+            for at in [self.demo_wave_at, self.demo_blink_at, self.demo_term_at]
+                .into_iter()
+                .flatten()
+            {
+                ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
             }
         }
         // 火柴盒形态：只画那三行，其余区块一律不画
@@ -1018,26 +1060,14 @@ impl Sentinel {
         // 放在最后：这层拖拽把手要盖在内容之上才收得到边缘的按下
         self.resize_edges(ui);
         self.consent_modal(&ctx);
-        // C/S 架构：波形曲线与 terminal 滚动都是「数据驱动」——服务端 500ms 推快照，
-        // pump() 收到新快照就会 request_repaint()，闲时不需要周期重绘整个 GUI。
-        // 只有三类情况需要周期醒一次：
-        //   1) 网卡灯的脉冲衰减是连续动画，得按帧刷新（否则闪一下就没了）；
-        //   2) 交互后一小段，尽快刷出开关的服务端确认；
-        //   3) 演示模式没有真实快照，demo 波形/终端滚动靠定时器推进，需要一个兜底周期。
-        let recently_interacted = self
-            .interact_at
-            .is_some_and(|at| at.elapsed() < Duration::from_millis(1200));
-        let blinking = self.up_blink.is_some() || self.down_blink.is_some();
-        let demo_mode = self.helper.is_none() && self.snap.privileged;
-        if blinking || recently_interacted {
+        if self.view == ViewKind::Network && self.detail_open
+            && (self.up_blink.is_some() || self.down_blink.is_some())
+        {
             ctx.request_repaint_after(Duration::from_millis(50));
-        } else if demo_mode {
-            ctx.request_repaint_after(Duration::from_millis(400));
         }
-        // 真实模式闲时：什么都不设，egui 只在鼠标/键盘输入或新快照到达时醒来。
     }
 
-    fn pump(&mut self, ctx: &egui::Context) {
+    fn pump(&mut self) {
         let mut got = false;
         let mut lines: Vec<String> = Vec::new();
         let mut gone = false;
@@ -1059,6 +1089,7 @@ impl Sentinel {
                 // 直接按条处理即可。早前按 `snap.ts != last_snap_ts` 去重，但 ts 是秒级
                 // 分辨率，会把 2Hz 的快照活活砍成 1Hz（波形和「新建连接」窗口都少走一半）。
                 self.push_waves(&snap);
+                self.terminal_history.observe(&snap);
                 let live: Vec<String> = snap.apps.iter().map(|a| a.key.clone()).collect();
                 // 应用退出后，它的波形/排序冻结值也要清掉，否则长跑几天会攒一堆死 key。
                 self.waves.retain(|k, _| live.contains(k));
@@ -1073,36 +1104,30 @@ impl Sentinel {
                     };
                     self.notice = Some((n.clone(), color));
                 }
+                // 下一份有效快照不论成功、失败或应用退出，都以服务上报为准。
+                self.pending_rules.clear();
                 self.snap = snap;
+                self.sampled_at = Some(Instant::now());
+                self.reconnect_tries = 0;
+                self.feed = if self.snap.privileged {
+                    Feed::Live
+                } else {
+                    self.kill_confirm = None;
+                    Feed::ReadOnly
+                };
             }
         }
         if gone {
-            self.helper = None;
-            if self.reconnect_at.is_none() {
-                self.reconnect_at = Some(std::time::Instant::now() + Duration::from_secs(1));
-                self.reconnect_tries = 0;
-            }
-            self.status = "服务断开，正在重连…".into();
-        }
-        if got {
-            ctx.request_repaint();
-            self.update_blink();
-        }
-
-        if got {
-            // 服务是 SYSTEM，正常时 privileged=true。异常时如实说，
-            // 不要让用户以为拦截已经生效。
-            self.status = if self.snap.privileged {
-                "服务已连接（SYSTEM）：可观测与拦截".to_string()
-            } else {
-                "已连接，但服务没有权限改 WFP：只能观测".to_string()
-            };
+            self.disconnect();
         }
         self.sync_selection();
         if let Some(sel) = self.selected.clone() {
             if !self.snap.apps.iter().any(|a| a.key == sel) && !self.waves.contains_key(&sel) {
                 self.selected = self.snap.apps.first().map(|a| a.key.clone());
             }
+        }
+        if got && !gone {
+            self.update_blink();
         }
     }
 
@@ -1210,29 +1235,47 @@ impl Sentinel {
         }
     }
 
-    /// 采集器断了就自己接回来。
-    ///
-    /// 以前只会把底栏改成「已退出」，数据停在最后一帧——看着像卡死，
-    /// 而规则可能还在生效，用户完全不知道。现在按 1/2/4/8…30 秒退避重试。
-    fn try_reconnect(&mut self) {
-        let Some(at) = self.reconnect_at else { return };
-        if std::time::Instant::now() < at {
+    fn disconnect(&mut self) {
+        self.helper = None;
+        self.feed = Feed::Disconnected;
+        self.pending_rules.clear();
+        self.queue_reconnect();
+        self.kill_confirm = None;
+        self.last_prompt_id = None;
+        self.up_blink = None;
+        self.down_blink = None;
+        self.notice = None;
+    }
+
+    fn queue_reconnect(&mut self) {
+        let secs = (1u64 << self.reconnect_tries.min(5)).min(30);
+        self.reconnect_at = Some(Instant::now() + Duration::from_secs(secs));
+    }
+
+    /// 只按重连截止时间唤醒一次，不用轮询。
+    fn try_reconnect(&mut self, ctx: &egui::Context) {
+        if self.quitting {
             return;
         }
-        match Helper::connect() {
-            Ok(h) => {
-                self.helper = Some(h);
-                self.reconnect_at = None;
-                self.reconnect_tries = 0;
-                self.notice = Some(("服务已重新连上".into(), theme::OK));
-                self.status = "服务已连接".into();
-            }
-            Err(e) => {
-                self.reconnect_tries = self.reconnect_tries.saturating_add(1);
-                let secs = (1u64 << self.reconnect_tries.min(4)).min(30);
-                self.reconnect_at = Some(std::time::Instant::now() + Duration::from_secs(secs));
-                self.status = format!("服务未连接，{secs} 秒后重试（{e}）");
-            }
+        if self.reconnect_at.is_some_and(|at| Instant::now() >= at) {
+            self.reconnect_now(ctx);
+        }
+        if let Some(at) = self.reconnect_at {
+            // egui 提前一个预测帧发出 repaint。抵消这一提前量，避免在截止时间前反复醒来。
+            let predicted = Duration::try_from_secs_f32(ctx.input(|i| i.predicted_dt)).unwrap_or_default();
+            ctx.request_repaint_after(at.saturating_duration_since(Instant::now()) + predicted);
+        }
+    }
+
+    fn status_label(&self) -> (&'static str, Color32) {
+        match (self.feed, self.sampled_at.is_some()) {
+            (Feed::Demo, _) => (tr("○ 演示数据", "○ Demo data"), theme::DIM),
+            (Feed::Connecting, false) => (tr("○ 连接中", "○ Connecting"), theme::WARN),
+            (Feed::Connecting, true) => (tr("○ 连接中 · 旧数据", "○ Connecting · Stale data"), theme::WARN),
+            (Feed::Disconnected, false) => (tr("○ 服务未连接", "○ Service offline"), theme::DANGER),
+            (Feed::Disconnected, true) => (tr("○ 服务断开 · 旧数据", "○ Disconnected · Stale data"), theme::DANGER),
+            (Feed::ReadOnly, _) => (tr("● 已连接 · 只读", "● Connected · Read-only"), theme::WARN),
+            (Feed::Live, _) => (tr("● 服务已连接（SYSTEM）", "● Connected (SYSTEM)"), theme::OK),
         }
     }
 
@@ -1390,7 +1433,7 @@ impl Sentinel {
             // 回车与点开关走同一段逻辑，两处行为不会走偏。
             if let Some(sel) = self.selected.clone() {
                 match visible.iter().find(|a| a.key == sel) {
-                    Some(app) => self.toggle_block(app),
+                    Some(app) => self.toggle_block(ui.ctx(), app),
                     // 选中的行被搜索筛掉了就别动手：眼睛看不见的东西不该被拦。
                     None => {
                         if self.snap.apps.iter().any(|a| a.key == sel) {
@@ -1427,55 +1470,95 @@ impl Sentinel {
         self.detail_open = true;
     }
 
-    fn send(&mut self, cmd: Cmd) {
-        let Some(h) = self.helper.as_mut() else {
-            self.notice = Some(("服务未连接".into(), theme::DANGER));
-            return;
-        };
-        // 发了命令就立刻提高重绘频率，尽快把服务端确认刷出来。
-        self.interact_at = Some(std::time::Instant::now());
-        match h.send(&cmd) {
-            Ok(()) => {
-                if let Cmd::Block { key } = &cmd {
-                    self.notice = Some((format!("已下发阻断：{key}"), theme::WARN));
-                }
-            }
-            Err(e) => self.notice = Some((e, theme::DANGER)),
+    fn rule_actions_available(&self) -> bool {
+        self.feed == Feed::Live && self.helper.is_some() && !self.quitting
+    }
+
+    fn rule_switch_state(&self, app: &AppNet) -> (bool, bool) {
+        match self.pending_rules.get(&app.key) {
+            Some(&target) => (target, true),
+            None => (app.rule_state.as_ref().map_or(app.blocked, |state| state.desired), false),
         }
     }
 
-    fn toggle_block(&mut self, app: &AppNet) {
-        // 服务没连上、或服务本身没有权限时改不了 WFP。
-        if !self.snap.privileged {
-            self.notice = Some((
-                "服务未连接或未以 SYSTEM 运行，无法改 WFP（需要管理员授权安装/启动服务）".into(),
-                theme::WARN,
-            ));
+    fn require_rule_actions(&mut self) -> bool {
+        if self.rule_actions_available() {
+            return true;
+        }
+        let reason = match self.feed {
+            Feed::Demo => tr("演示数据不能修改规则", "Rules cannot be changed in demo mode"),
+            Feed::Connecting => tr("等待服务快照，暂不能操作", "Waiting for the first snapshot"),
+            Feed::Disconnected => tr("服务未连接，无法操作", "Service offline; action unavailable"),
+            Feed::ReadOnly => tr("服务只读，无法操作", "Read-only service; action unavailable"),
+            Feed::Live => tr("暂不能操作", "Action unavailable"),
+        };
+        self.notice = Some((reason.into(), theme::WARN));
+        false
+    }
+
+    fn send(&mut self, ctx: &egui::Context, cmd: Cmd) {
+        let rule = match &cmd {
+            Cmd::Block { key } => Some((key, true)),
+            Cmd::Unblock { key } => Some((key, false)),
+            _ => None,
+        };
+        if self.feed == Feed::Demo {
+            if let Some((key, target)) = rule {
+                if let Some(app) = self.snap.apps.iter_mut().find(|a| &a.key == key) {
+                    app.blocked = target;
+                    self.snap.rule_count = self.snap.apps.iter().filter(|a| a.blocked).count();
+                    self.notice = Some((tr("仅演示：未修改系统规则", "Demo only: system rules unchanged").into(), theme::DIM));
+                    ctx.request_discard("demo rule switch");
+                    ctx.request_repaint();
+                }
+                return;
+            }
+        }
+        if !self.require_rule_actions() { return; }
+        // 只操作最新快照中的应用；确认期间不重复下发或反向覆盖。
+        if rule.is_some_and(|(key, _)| {
+            self.pending_rules.contains_key(key) || !self.snap.apps.iter().any(|app| &app.key == key)
+        }) {
             return;
         }
-        let blocked = app.blocked;
-        let key = app.key.clone();
-        // 乐观更新：先把本地快照里的 blocked 翻过去，让开关立刻响应；服务端下一条
-        // 快照会带回确认结果——成功就保持一致，失败自动翻回（配合 notice 说明原因）。
-        if let Some(a) = self.snap.apps.iter_mut().find(|a| a.key.as_str() == key.as_str()) {
-            a.blocked = !blocked;
+        let Some(h) = self.helper.as_mut() else { return };
+        match h.send(&cmd) {
+            Ok(()) => {
+                if let Some((key, target)) = rule {
+                    self.pending_rules.insert(key.clone(), target);
+                    self.notice = None;
+                    // 详情开关在动作处理前已经画过；用同一帧的后续 pass 绘出确认态。
+                    ctx.request_discard("rule switch pending");
+                    if !ctx.will_discard() {
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            Err(e) => {
+                self.disconnect();
+                self.link_error = Some(e);
+                ctx.request_repaint();
+            }
         }
-        if blocked {
-            self.send(Cmd::Unblock { key });
-        } else {
-            self.send(Cmd::Block { key });
-        }
+    }
+
+    fn toggle_block(&mut self, ctx: &egui::Context, app: &AppNet) {
+        // 命令以服务快照为准；pending 只影响开关显示。
+        self.send(ctx, rule_actions(app).0.command(app.key.clone()));
     }
 
     /// 「关闭进程」的两步确认。详情卡和右键菜单共用，行为不会走偏。
-    fn request_kill(&mut self, app: &AppNet) {
+    fn request_kill(&mut self, ctx: &egui::Context, app: &AppNet) {
+        if !self.require_rule_actions() {
+            return;
+        }
         match kill_step(
             self.kill_confirm.as_ref(),
             &app.key,
             std::time::Instant::now(),
         ) {
             KillStep::Fire => {
-                self.send(Cmd::Kill {
+                self.send(ctx, Cmd::Kill {
                     key: app.key.clone(),
                     exe: app.exe.clone(),
                 });
@@ -1556,7 +1639,7 @@ impl Sentinel {
                         self.view = ViewKind::Network;
                     }
                     ui.add_space(6.0);
-                    let badge = if self.snap.consent.is_some() { Some("1") } else { None };
+                    let badge = self.visible_consent().then_some("1");
                     if navtab(ui, "上传授权", self.view == ViewKind::Privacy, badge) {
                         self.view = ViewKind::Privacy;
                     }
@@ -1583,7 +1666,15 @@ impl Sentinel {
             });
     }
 
+    fn visible_consent(&self) -> bool {
+        self.snap.consent.is_some() && (self.rule_actions_available() || self.feed == Feed::Demo)
+    }
+
     fn consent_modal(&mut self, ctx: &egui::Context) {
+        if !self.visible_consent() {
+            self.last_prompt_id = None;
+            return;
+        }
         let Some(p) = self.snap.consent.clone() else {
             self.last_prompt_id = None;
             return;
@@ -1796,7 +1887,8 @@ impl Sentinel {
                             let deny_w = (total_w * 0.57).max(180.0);
                             let allow_w = (total_w - deny_w - 10.0).max(120.0);
                             if ui
-                                .add(
+                                .add_enabled(
+                                    self.rule_actions_available(),
                                     Button::new(
                                         RichText::new("否 / 拦截（默认）")
                                             .size(12.0)
@@ -1814,7 +1906,8 @@ impl Sentinel {
                                 });
                             }
                             if ui
-                                .add(
+                                .add_enabled(
+                                    self.rule_actions_available(),
                                     Button::new(
                                         RichText::new("是 / 允许").size(12.0).color(theme::TEXT),
                                     )
@@ -1832,13 +1925,14 @@ impl Sentinel {
                     });
             });
         if let Some(c) = cmd {
-            self.send(c);
+            self.send(ctx, c);
         }
     }
 
     fn privacy_view(&mut self, ui: &mut Ui) {
         let rules = self.snap.privacy_rules.clone();
-        let pending = self.snap.consent.is_some();
+        let pending = self.visible_consent();
+        let writable = self.rule_actions_available();
         let mut cmd: Option<Cmd> = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1910,11 +2004,11 @@ impl Sentinel {
                                                 .color(if r.allow { theme::OK } else { theme::DANGER }),
                                         );
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if ui.add(Button::new(RichText::new("撤销").size(11.0).color(theme::DANGER)).fill(theme::FIELD)).clicked() {
+                                            if ui.add_enabled(writable, Button::new(RichText::new("撤销").size(11.0).color(theme::DANGER)).fill(theme::FIELD)).clicked() {
                                                 cmd = Some(Cmd::PrivacySet { app: r.app.clone(), allow: None });
                                             }
                                             let flip = if r.allow { "改为拦截" } else { "改为允许" };
-                                            if ui.add(Button::new(RichText::new(flip).size(11.0).color(theme::TEXT)).fill(theme::FIELD)).clicked() {
+                                            if ui.add_enabled(writable, Button::new(RichText::new(flip).size(11.0).color(theme::TEXT)).fill(theme::FIELD)).clicked() {
                                                 cmd = Some(Cmd::PrivacySet { app: r.app.clone(), allow: Some(!r.allow) });
                                             }
                                         });
@@ -1924,7 +2018,7 @@ impl Sentinel {
                     });
             });
         if let Some(c) = cmd {
-            self.send(c);
+            self.send(ui.ctx(), c);
         }
     }
 
@@ -2069,39 +2163,26 @@ impl Sentinel {
                         // 统计用「规则数」而不是「当前生效数」：
                         // 应用没开着时规则还在，数字不该跟着跳。
                         if self.snap.rule_count > 0 {
+                            let stale = matches!(self.feed, Feed::Disconnected | Feed::Connecting);
+                            let label = if stale { tr("旧规则数", "Last rule count") } else { tr("拦截规则", "Block rules") };
                             ui.label(
-                                RichText::new(format!("已拦截 {} ", self.snap.rule_count))
+                                RichText::new(format!("{label} {} ", self.snap.rule_count))
                                     .size(11.0)
                                     .color(theme::WARN),
                             )
-                            .on_hover_text(
-                                "规则存在磁盘上，关掉界面或重启后仍然生效。\n\
-                                 WFP 不提供按过滤器的拦截计数。",
-                            );
+                            .on_hover_text(if stale {
+                                tr("来自最后一次快照，不代表当前规则状态。", "From the last snapshot, not the current rule state.")
+                            } else {
+                                tr("统计规则数，不是 WFP 拦截次数。", "Counts rules, not connections blocked by WFP.")
+                            });
                         }
 
-                        // 演示模式（有数据但没连服务）不显示「重连服务」——那不是断连。
-                        if self.helper.is_none() && !self.snap.privileged {
-                            if ui
-                                .add(
-                                    Button::new(RichText::new("重连服务").size(11.5))
-                                        .min_size(vec2(88.0, 24.0)),
-                                )
-                                .clicked()
-                            {
-                                self.reconnect_now();
-                            }
-                        } else if !self.snap.privileged {
-                            // 连上了但服务没权限：重连没用，直接说清楚。
-                            ui.label(
-                                RichText::new("服务权限不足")
-                                    .size(11.0)
-                                    .color(theme::DANGER),
-                            )
-                            .on_hover_text(
-                                "服务已连接，但没有权限改 WFP。\n\
-                                 请以管理员运行 scripts\\install.ps1 安装/启动 LocalSystem 服务。",
-                            );
+                        if self.feed == Feed::Disconnected
+                            && ui.add(Button::new(RichText::new(tr("重连服务", "Reconnect")).size(11.5))
+                                .min_size(vec2(88.0, 24.0))).clicked()
+                        {
+                            self.reconnect_now(ui.ctx());
+                            ui.ctx().request_repaint();
                         }
                     });
                 });
@@ -2109,16 +2190,22 @@ impl Sentinel {
     }
 
     /// 手动重连服务，不等退避计时。GUI 本身永远不提权。
-    fn reconnect_now(&mut self) {
-        match Helper::connect() {
+    fn reconnect_now(&mut self, ctx: &egui::Context) {
+        if self.feed != Feed::Disconnected || self.quitting {
+            return;
+        }
+        self.reconnect_tries = self.reconnect_tries.saturating_add(1);
+        match Helper::connect(ctx) {
             Ok(h) => {
                 self.helper = Some(h);
+                self.feed = Feed::Connecting;
                 self.reconnect_at = None;
-                self.reconnect_tries = 0;
-                self.notice = Some(("服务已连接".into(), theme::OK));
+                self.link_error = None;
+                self.notice = None;
             }
             Err(e) => {
-                self.notice = Some((format!("服务未运行：{e}"), theme::DANGER));
+                self.queue_reconnect();
+                self.link_error = Some(e);
             }
         }
     }
@@ -2136,22 +2223,33 @@ impl Sentinel {
             }))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // 左：● 服务已连接（SYSTEM）· 状态（对齐 Demo 的 .status-left）
-                    let (dot, dot_color) = if self.helper.is_some() {
-                        ("● 服务已连接（SYSTEM）", theme::OK)
-                    } else {
-                        ("○ 服务未连接", theme::DANGER)
+                    let (dot, dot_color) = self.status_label();
+                    let hint = match self.feed {
+                        Feed::Disconnected => self.link_error.as_deref().unwrap_or(tr("服务连接已断开", "The service connection has closed")),
+                        Feed::Connecting => tr("等待本次连接的第一份快照", "Waiting for this connection's first snapshot"),
+                        Feed::ReadOnly => tr("服务没有权限修改 WFP 规则", "The service cannot change WFP rules"),
+                        Feed::Demo => tr("显示模拟流量，不连接服务", "Simulated traffic; no service connection"),
+                        Feed::Live => tr("显示实时快照，可修改规则", "Live snapshots; rule changes available"),
                     };
-                    ui.label(RichText::new(dot).size(11.0).color(dot_color));
+                    ui.label(RichText::new(dot).size(11.0).color(dot_color)).on_hover_text(hint);
                     ui.label(RichText::new("·").size(11.0).color(theme::FAINT));
 
-                    // 状态消息：notice 优先（带各自的语义色），默认状态用 Demo 的 --green。
+                    // 操作反馈不覆盖连接状态灯。
                     let (msg, color) = if let Some((m, c)) = &self.notice {
                         (m.clone(), *c)
-                    } else if let Some(e) = &self.snap.error {
-                        (format!("采集异常：{e}"), theme::DANGER)
+                    } else if !self.pending_rules.is_empty() {
+                        (tr("已下发，等待服务确认", "Request sent; awaiting confirmation").into(), theme::WARN)
+                    } else if let Some(e) = self.snap.error.as_ref().filter(|_| matches!(self.feed, Feed::Live | Feed::ReadOnly)) {
+                        (format!("{}: {e}", tr("采集异常", "Collection error")), theme::DANGER)
                     } else {
-                        (self.status.clone(), theme::GREEN)
+                        let status = match self.feed {
+                            Feed::Disconnected => tr("自动重连", "Auto-retry"),
+                            Feed::Connecting => tr("等待快照", "Waiting for data"),
+                            Feed::Demo => tr("模拟流量", "Simulated traffic"),
+                            Feed::ReadOnly => tr("仅观测", "Monitoring only"),
+                            Feed::Live => tr("实时观测", "Live monitoring"),
+                        };
+                        (status.into(), theme::DIM)
                     };
                     ui.add(
                         egui::Label::new(RichText::new(&msg).size(11.0).color(color)).truncate(),
@@ -2160,7 +2258,7 @@ impl Sentinel {
                     // 右：固定说明
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new("天网哨兵 · 观测与按应用拦截")
+                            RichText::new(tr("天网哨兵 · 观测与按应用拦截", "Skynet Firewall · Monitor and block apps"))
                                 .size(11.0)
                                 .color(theme::FAINT),
                         );
@@ -2251,8 +2349,9 @@ impl Sentinel {
         }
 
         let mut clicked_row: Option<String> = None;
+        let writable = self.rule_actions_available();
         // 右键菜单只置标志，动作在循环外做，避免借 self 的 UI 闭包里再借一次。
-        let mut ctx_block: Option<String> = None;
+        let mut ctx_rule = None;
         let mut ctx_kill: Option<String> = None;
         let mut ctx_priv: Option<(String, u8)> = None;
 
@@ -2269,39 +2368,35 @@ impl Sentinel {
             &self.rate_order,
         );
 
-        // 真实进程图标：只为还没见过的 exe 提取一次，之后走缓存。
-        // 提取放在滚动区外面，行渲染只读缓存，避免在行循环里借 self 改缓存。
-        {
-            let ctx = ui.ctx().clone();
-            for a in &visible {
-                if a.exe.is_empty() || self.app_icons.contains_key(&a.exe) {
-                    continue;
-                }
-                let tex = extract_exe_icon(&a.exe)
-                    .map(|img| ctx.load_texture(&a.exe, img, egui::TextureOptions::LINEAR));
-                self.app_icons.insert(a.exe.clone(), tex);
-            }
-        }
-
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .show_rows(ui, ROW_H, visible.len(), |ui, rows| {
                 if visible.is_empty() {
                     ui.add_space(28.0);
                     ui.vertical_centered(|ui| {
                         let msg = if !self.snap.apps.is_empty() {
                             "没有匹配的应用（清掉筛选试试）"
-                        } else if self.snap.privileged {
-                            "当前没有联网进程"
                         } else {
-                            "服务未连接：请确认天网哨兵服务已安装并启动"
+                            match self.feed {
+                                Feed::Disconnected if self.sampled_at.is_none() => tr("服务未连接：请确认天网哨兵服务已安装并启动", "Service offline. Check that Skynet Firewall is installed and running."),
+                                Feed::Connecting => tr("等待服务快照…", "Waiting for service data…"),
+                                Feed::Disconnected => tr("最后一次快照没有联网进程", "No networked processes in the last snapshot"),
+                                _ => tr("当前没有联网进程", "No networked processes"),
+                            }
                         };
                         ui.label(RichText::new(msg).size(12.0).color(theme::FAINT));
                     });
                     return;
                 }
 
-                for (idx, app) in visible.iter().enumerate() {
+                for idx in rows {
+                    let app = visible[idx];
+                    if !app.exe.is_empty() && !self.app_icons.contains_key(&app.exe) {
+                        let tex = extract_exe_icon(&app.exe).map(|img| {
+                            ui.ctx().load_texture(&app.exe, img, egui::TextureOptions::LINEAR)
+                        });
+                        self.app_icons.insert(app.exe.clone(), tex);
+                    }
                     let sel = self.selected.as_deref() == Some(app.key.as_str());
                     let (rect, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
@@ -2334,7 +2429,7 @@ impl Sentinel {
                     }
 
                     // 整行可点：列表只负责选，操控在右侧详情卡里
-                    let row_resp = ui.interact(rect, ui.id().with(("row", idx)), Sense::click());
+                    let row_resp = ui.interact(rect, ui.id().with(("row", &app.key)), Sense::click());
                     if row_resp.hovered() && !sel {
                         ui.painter().rect_filled(rect, 0.0, theme::ROW_HOVER);
                     }
@@ -2357,38 +2452,38 @@ impl Sentinel {
                     row_resp.context_menu(|ui| {
                         ui.set_min_width(150.0);
                         ui.spacing_mut().item_spacing.y = 6.0;
-                        let (label, icon, fg, hint) = if app.blocked {
-                            (
-                                "解除拦截",
-                                ActionIcon::Check,
-                                theme::DIM,
-                                "解除拦截，恢复这个应用的网络",
-                            )
-                        } else {
-                            (
-                                "拦截",
-                                ActionIcon::Ban,
-                                theme::DANGER,
-                                "断掉这个应用的全部网络（出站+入站，可解除）",
-                            )
-                        };
-                        if action_button(ui, icon, label, fg, hint) {
-                            ctx_block = Some(app.key.clone());
-                            ui.close();
+                        let stale = matches!(self.feed, Feed::Connecting | Feed::Disconnected);
+                        rule_status(ui, app, self.feed == Feed::Demo, stale);
+                        ui.separator();
+                        if !writable {
+                            ui.disable();
                         }
+                        let (primary, secondary) = rule_actions(app);
+                        let pending = self.pending_rules.contains_key(&app.key);
+                        if pending {
+                            ui.label(RichText::new(tr("确认中", "Confirming…")).color(theme::WARN));
+                        }
+                        ui.add_enabled_ui(!pending, |ui| {
+                            for action in std::iter::once(primary).chain(secondary) {
+                                if action.button(ui) {
+                                    ctx_rule = Some((app.key.clone(), action));
+                                    ui.close();
+                                }
+                            }
+                        });
                         // 上下两项之间用一条横向分割线分组。
                         ui.separator();
                         let (ktext, kfg) = if confirming {
-                            ("确认关闭", theme::DANGER)
+                            (tr("确认关闭", "Confirm close"), theme::DANGER)
                         } else {
-                            ("关闭进程", theme::WARN)
+                            (tr("关闭进程", "End process"), theme::WARN)
                         };
                         if action_button(
                             ui,
                             ActionIcon::Power,
                             ktext,
                             kfg,
-                            "强制结束该应用的进程（不可撤销）",
+                            tr("强制结束该应用的进程（不可撤销）", "Force this app to quit; cannot be undone"),
                         ) {
                             ctx_kill = Some(app.key.clone());
                             ui.close();
@@ -2606,13 +2701,11 @@ impl Sentinel {
                 }
             });
 
-        if let Some(key) = ctx_block {
-            if let Some(app) = self.snap.apps.iter().find(|a| a.key == key).cloned() {
-                self.selected = Some(key);
-                self.user_picked = true;
-                self.detail_open = true;
-                self.toggle_block(&app);
-            }
+        if let Some((key, action)) = ctx_rule {
+            self.selected = Some(key.clone());
+            self.user_picked = true;
+            self.detail_open = true;
+            self.send(ui.ctx(), action.command(key));
         }
         if let Some((key, kind)) = ctx_priv {
             let e = self.priv_ui.entry(key).or_default();
@@ -2627,7 +2720,7 @@ impl Sentinel {
                 self.selected = Some(key);
                 self.user_picked = true;
                 self.detail_open = true;
-                self.request_kill(&app);
+                self.request_kill(ui.ctx(), &app);
             }
         }
         if let Some(key) = clicked_row {
@@ -2647,8 +2740,13 @@ impl Sentinel {
         let Some(app) = self.snap.apps.iter().find(|a| a.key == sel).cloned() else {
             return;
         };
+        let writable = self.rule_actions_available();
+        let demo = self.feed == Feed::Demo;
+        let stale = matches!(self.feed, Feed::Connecting | Feed::Disconnected);
+        let (primary, _) = rule_actions(&app);
+        let (switch_on, pending) = self.rule_switch_state(&app);
         let mut close_req = false;
-        let mut block_req = false;
+        let mut rule_req = None;
         let mut kill_req = false;
         let mut pref = self.priv_ui.get(&app.key).copied().unwrap_or_default();
         let mut pref_changed = false;
@@ -2792,39 +2890,31 @@ impl Sentinel {
                                 &app.user
                             },
                         );
-                        kv(
-                            ui,
-                            "状态",
-                            if app.blocked {
-                                "已拦截（WFP）"
-                            } else {
-                                "正常"
-                            },
-                        );
+                        rule_status(ui, &app, demo, stale);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("端口").size(11.0).color(theme::FAINT));
+                            ui.label(RichText::new(tr("范围：应用双向连接", "Scope: both directions")).size(11.0).color(theme::FAINT));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let mut on = app.blocked;
-                                if toggle_switch(ui, &mut on) {
-                                    block_req = true;
+                                let can_toggle = (writable || demo) && !pending && primary != RuleAction::RetryUnblock;
+                                if ui.add_enabled_ui(can_toggle, |ui| intent_switch(ui, switch_on)).inner {
+                                    rule_req = Some(if switch_on { RuleAction::Unblock } else { RuleAction::Block });
                                 }
-                                ui.label(
-                                    RichText::new(if app.blocked { "已拦截" } else { "拦截" })
-                                        .size(11.0)
-                                        .color(if app.blocked {
-                                            theme::DANGER
-                                        } else {
-                                            theme::DIM
-                                        }),
-                                );
+                                if pending {
+                                    ui.label(RichText::new(tr("确认中", "Confirming…")).size(11.0).color(theme::WARN));
+                                }
                             });
                         });
+                        if app.rule_state.as_ref().is_some_and(|s| s.error.is_some())
+                            && matches!(primary, RuleAction::RetryBlock | RuleAction::RetryUnblock)
+                            && ui.add_enabled_ui(writable && !pending, |ui| primary.button(ui)).inner
+                        {
+                            rule_req = Some(primary);
+                        }
                         if !app.blocked {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("长连接").size(11.0).color(theme::FAINT));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let mut on = pref.long_conn;
-                                    if toggle_switch(ui, &mut on) {
+                                    if ui.add_enabled_ui(writable || demo, |ui| toggle_switch(ui, &mut on)).inner {
                                         pref.long_conn = on;
                                         pref_changed = true;
                                     }
@@ -2839,7 +2929,7 @@ impl Sentinel {
                                 ui.label(RichText::new("上行").size(11.0).color(theme::FAINT));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let mut on = pref.upload_allowed;
-                                    if toggle_switch(ui, &mut on) {
+                                    if ui.add_enabled_ui(writable || demo, |ui| toggle_switch(ui, &mut on)).inner {
                                         pref.upload_allowed = on;
                                         pref_changed = true;
                                     }
@@ -2855,7 +2945,7 @@ impl Sentinel {
                                     ui.label(RichText::new("上行限速").size(11.0).color(theme::FAINT));
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         let mut on = pref.upload_limit.is_some();
-                                        if toggle_switch(ui, &mut on) {
+                                        if ui.add_enabled_ui(writable || demo, |ui| toggle_switch(ui, &mut on)).inner {
                                             pref.upload_limit = if on { Some(10) } else { None };
                                             pref_changed = true;
                                         }
@@ -2900,7 +2990,7 @@ impl Sentinel {
                             });
                     }); // detail_top
 
-                // 动作固定在滚动区下方：即使当前进程的作用/警告很长，拦截和关闭也永远可见。
+                // 进程操作保持独立；网络规则只在上方开关区修改。
                 Frame::NONE
                     .inner_margin(Margin {
                         left: 12,
@@ -2911,27 +3001,9 @@ impl Sentinel {
                     .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 11.0;
-                    let (label, icon, fg, hint) = if app.blocked {
-                        (
-                            "解除拦截",
-                            ActionIcon::Check,
-                            theme::DIM,
-                            "解除拦截，恢复这个应用的网络",
-                        )
-                    } else {
-                        (
-                            "拦截",
-                            ActionIcon::Ban,
-                            theme::DANGER,
-                            "断掉这个应用的全部网络（出站+入站，可解除）",
-                        )
-                    };
-                    if action_button(ui, icon, label, fg, hint) {
-                        block_req = true;
+                    if !writable {
+                        ui.disable();
                     }
-
-                    action_divider(ui);
-
                     // 关闭进程：第一次点变成「确认关闭」，3 秒内再点才真发信号。
                     // 杀进程不可逆，值一步误触的代价比多点一次大得多。
                     let confirming = self
@@ -2940,16 +3012,16 @@ impl Sentinel {
                         .map(|(k, t)| k == &app.key && *t > std::time::Instant::now())
                         .unwrap_or(false);
                     let (ktext, kfg) = if confirming {
-                        ("确认关闭", theme::DANGER)
+                        (tr("确认关闭", "Confirm close"), theme::DANGER)
                     } else {
-                        ("关闭进程", theme::WARN)
+                        (tr("关闭进程", "End process"), theme::WARN)
                     };
                     if action_button(
                         ui,
                         ActionIcon::Power,
                         ktext,
                         kfg,
-                        "强制结束该应用的进程（不可撤销）",
+                        tr("强制结束该应用的进程（不可撤销）", "Force this app to quit; cannot be undone"),
                     ) {
                         kill_req = true;
                     }
@@ -2960,29 +3032,8 @@ impl Sentinel {
                 ui.separator();
                 ui.add_space(6.0);
 
-                // tcp / udp 各占一个页签，一次只看一组。组内活跃的排前面——
-                // 否则一屏全是闲着的 LISTEN/UNCONN，在传数据的那几条被挤到看不见。
-                // Demo：被拦截的应用终端直接空（连接已被切断），不再显示旧连接。
-                let (mut tcp, mut udp): (Vec<&Conn>, Vec<&Conn>) = if app.blocked {
-                    (Vec::new(), Vec::new())
-                } else {
-                    (
-                        app.conn_list.iter().filter(|c| c.proto == "tcp").collect(),
-                        app.conn_list.iter().filter(|c| c.proto != "tcp").collect(),
-                    )
-                };
-                // 排序由方向开关决定：两盏都亮按上下行合计，只亮一盏就按那一个方向。
-                // 演示模式不重排：新连接按追加顺序留在底部，视图从下往上滚（新行在底部）。
-                let demo_term = self.helper.is_none() && self.snap.privileged;
-                if !demo_term {
-                    let busy = |a: &&Conn, b: &&Conn| {
-                        let ka = conn_metric(a, self.conn_dirs);
-                        let kb = conn_metric(b, self.conn_dirs);
-                        kb.total_cmp(&ka)
-                    };
-                    tcp.sort_by(busy);
-                    udp.sort_by(busy);
-                }
+                let demo_term = self.feed == Feed::Demo;
+                let (tcp, udp) = self.terminal_history.rows(&app, demo_term);
 
                 // 终端窗体：头部（TCP/UDP 开关 + 方向灯）和连接行包在同一块绿底里，
                 // 对齐 Demo 的 .terminal-panel（head 和 body 一起）。
@@ -3015,10 +3066,11 @@ impl Sentinel {
                         } else {
                             blink_level(self.down_blink, now)
                         };
-                        if term_dir_button(ui, Dir::Up, self.conn_dirs.up, TERM_UP, up, dir_w) {
+                        let observed = demo_term || self.conn_tab == ConnTab::Tcp;
+                        if term_dir_button(ui, Dir::Up, self.conn_dirs.up, TERM_UP, observed.then_some(up), dir_w) {
                             toggle_dir = Some(Dir::Up);
                         }
-                        if term_dir_button(ui, Dir::Down, self.conn_dirs.down, TERM_DOWN, down, dir_w) {
+                        if term_dir_button(ui, Dir::Down, self.conn_dirs.down, TERM_DOWN, observed.then_some(down), dir_w) {
                             toggle_dir = Some(Dir::Down);
                         }
                     });
@@ -3050,25 +3102,25 @@ impl Sentinel {
                                         .size(11.0)
                                         .color(MATRIX_DIM),
                                 );
-                            } else if demo_term {
-                                // 演示模式连接少（≤8 条）：留白放上面、行贴底，最新的在最下
-                                // （对齐 Demo 的 scrollTop=scrollHeight），新连接从底部往上冒。
+                            } else if shown.len() as f32 * CONN_ROW_H <= TERM_BODY_H {
+                                // 不足一屏：demo 和真实数据都把留白放上面。
+                                ui.spacing_mut().item_spacing.y = 0.0;
                                 let pad = (TERM_BODY_H - shown.len() as f32 * CONN_ROW_H).max(0.0);
                                 ui.add_space(pad);
                                 for c in shown {
-                                    conn_row(ui, c);
+                                    conn_row(ui, c, self.conn_dirs);
                                 }
                             } else {
                                 // show_rows 只渲染可见范围：浏览器这种几百条连接的应用，
                                 // 全量绘制的开销是每帧几千次文字绘制，虚拟化后只剩几十次。
                                 egui::ScrollArea::vertical()
-                                    .id_salt("connterm")
+                                    .id_salt(("connterm", &app.key, self.conn_tab == ConnTab::Tcp))
                                     .auto_shrink([false, false])
                                     .stick_to_bottom(true)
                                     .show_rows(ui, CONN_ROW_H, shown.len(), |ui, range| {
                                         for i in range {
                                             if let Some(c) = shown.get(i) {
-                                                conn_row(ui, c);
+                                                conn_row(ui, c, self.conn_dirs);
                                             }
                                         }
                                     });
@@ -3094,13 +3146,12 @@ impl Sentinel {
         }
         if pref_changed {
             self.priv_ui.insert(app.key.clone(), pref);
-            self.interact_at = Some(std::time::Instant::now());
         }
-        if block_req {
-            self.toggle_block(&app);
+        if let Some(action) = rule_req {
+            self.send(ui.ctx(), action.command(app.key.clone()));
         }
         if kill_req {
-            self.request_kill(&app);
+            self.request_kill(ui.ctx(), &app);
         }
     }
 }
@@ -3130,21 +3181,19 @@ fn native_hwnd(frame: &eframe::Frame) -> Option<isize> {
 }
 
 impl eframe::App for Sentinel {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.placement.bind(native_hwnd(frame));
+        // eframe 在窗口隐藏时也驱动 logic，因而不会漏掉托盘命令、快照或重连。
+        self.handle_tray(ctx);
+        if !self.quitting {
+            self.pump();
+            self.drive_qa(ctx);
+            self.try_reconnect(ctx);
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.sync_mini_chrome(frame);
-        if let Some(at) = self.qa_box_at {
-            if std::time::Instant::now() >= at {
-                self.qa_box_at = None;
-                eprintln!("QA：到点收成火柴盒形态");
-                self.enter_mini(ui.ctx());
-                // FWMON_QA_KEEP=1 时停在火柴盒不自动返回，方便验证图标与置顶
-                if std::env::var("FWMON_QA_KEEP").is_err() {
-                    self.qa_back_at =
-                        Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
-                }
-            }
-        }
-        self.handle_tray(ui.ctx());
 
         // 关窗口分两种：
         //   托盘菜单「退出」→ 断开 GUI 会话，服务继续跑
@@ -3176,21 +3225,12 @@ impl eframe::App for Sentinel {
             .ctx()
             .input(|i| i.modifiers.command && i.key_pressed(egui::Key::Q))
         {
-            self.shutdown();
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            self.quit_from_tray(ui.ctx());
         }
 
-        // QA：等几秒自动走一次「隐藏」，好让脚本验证收进托盘后还能叫回来。
-        // 跟点 X 走的是同一条分支。
-        if let Some(at) = self.qa_hide_at {
-            if std::time::Instant::now() >= at {
-                self.qa_hide_at = None;
-                self.drop_ui_for_background();
-                hide_to_tray(ui.ctx());
-                eprintln!("QA: 已收窗口（Wayland 下是最小化）");
-            }
+        if !self.quitting {
+            self.draw(ui);
         }
-        self.draw(ui);
     }
 }
 
@@ -3393,9 +3433,305 @@ mod tests {
             ..Default::default()
         };
         raw.events = events;
-        let mut out = ctx.run_ui(raw, |ui| s.draw(ui));
+        let mut out = ctx.run_ui(raw, |ui| {
+            s.pump();
+            s.draw(ui);
+        });
         // 测试里没人上传贴图，不清掉会在 Drop 时断言 panic
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn offscreen_process_icons_are_not_loaded_until_visible() {
+        let ctx = egui::Context::default();
+        let mut snap = snapshot(false);
+        let template = snap.apps[0].clone();
+        snap.apps = (0..96).map(|i| AppNet {
+            key: format!("p{i}"), name: format!("p{i}.exe"),
+            exe: format!("Z:\\nonexistent-fw-qa\\p{i}.exe"), ..template.clone()
+        }).collect();
+        let mut s = Sentinel::for_test(snap);
+        frame(&ctx, &mut s, vec![]);
+        assert!((1..32).contains(&s.app_icons.len()), "viewport icon cache: {}", s.app_icons.len());
+    }
+
+    /// 测量 egui 逻辑和布局，不含窗口合成/GPU；不打开系统管道。
+    #[test]
+    #[ignore = "opt-in release microbenchmark"]
+    fn bench_visible_process_rows() {
+        for count in [32, 256, 1024] {
+            let ctx = egui::Context::default();
+            let mut snap = snapshot(false);
+            let template = snap.apps[0].clone();
+            snap.apps = (0..count).map(|i| AppNet {
+                key: format!("sample-{i}"), name: format!("sample-{i}.exe"), ..template.clone()
+            }).collect();
+            let mut s = Sentinel::for_test(snap);
+            for _ in 0..8 { frame(&ctx, &mut s, vec![]); }
+            let mut us: Vec<_> = (0..64).map(|_| {
+                let t = Instant::now();
+                frame(&ctx, &mut s, vec![]);
+                t.elapsed().as_micros()
+            }).collect();
+            us.sort_unstable();
+            println!("process_rows={count} n=64 frame_us_p50={} frame_us_p95={}", us[31], us[60]);
+        }
+    }
+
+    // 测试只写 NUL，不接真实服务，也不操作本机规则。
+    fn fake_link(s: &mut Sentinel) -> std::sync::mpsc::Sender<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.helper = Some(Helper {
+            writer: File::options().write(true).open("NUL").unwrap(),
+            rx,
+        });
+        s.feed = Feed::Connecting;
+        s.reconnect_at = None;
+        tx
+    }
+
+    #[test]
+    fn retry_deadline_wakes_a_quiet_frame() {
+        let ctx = egui::Context::default();
+        // 先消费 egui 初始化时自带的立即重绘，再观察真正的空闲帧。
+        let _ = ctx.run_logic(&egui::RawInput::default(), |_| {});
+        let mut s = Sentinel::for_test(Snapshot::default());
+        s.reconnect_at = Some(std::time::Instant::now() + Duration::from_secs(20));
+        let (tx, rx) = std::sync::mpsc::channel();
+        ctx.set_request_repaint_callback(move |request| {
+            let _ = tx.send(request.delay);
+        });
+        let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| s.try_reconnect(ctx));
+        let delays: Vec<_> = rx.try_iter().collect();
+        assert_eq!(delays.len(), 1, "{delays:?}");
+        assert!(delays[0] > Duration::from_secs(10) && delays[0] <= Duration::from_secs(20), "{delays:?}");
+
+        s.reconnect_at = None;
+        let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| s.try_reconnect(ctx));
+        assert!(rx.try_recv().is_err(), "无截止时间时不能续帧");
+    }
+
+    #[test]
+    fn qa_deadline_is_scheduled_without_drawing() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run_logic(&egui::RawInput::default(), |_| {});
+        let mut s = Sentinel::for_test(Snapshot::default());
+        s.qa_quit_at = Some(Instant::now() + Duration::from_secs(10));
+        let (tx, rx) = std::sync::mpsc::channel();
+        ctx.set_request_repaint_callback(move |request| {
+            let _ = tx.send(request.delay);
+        });
+        let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| s.drive_qa(ctx));
+        let delays: Vec<_> = rx.try_iter().collect();
+        assert_eq!(delays.len(), 1, "{delays:?}");
+        assert!(delays[0] > Duration::from_secs(5) && delays[0] <= Duration::from_secs(10), "{delays:?}");
+        assert!(!s.quitting);
+    }
+
+    #[test]
+    fn same_second_snapshots_advance_waves_even_on_disconnect() {
+        let ctx = egui::Context::default();
+        let mut s = Sentinel::for_test(Snapshot::default());
+        let tx = fake_link(&mut s);
+        let mut snap = snapshot(true);
+        tx.send(serde_json::to_string(&snap).unwrap()).unwrap();
+        snap.apps[0].up_bps = 250.0;
+        tx.send(serde_json::to_string(&snap).unwrap()).unwrap();
+        drop(tx);
+        frame(&ctx, &mut s, vec![]);
+        assert_eq!(s.total.up, [100.0, 250.0]);
+        assert_eq!(s.waves["k1"].up, [100.0, 250.0]);
+        assert_eq!(s.feed, Feed::Disconnected);
+        assert_eq!(s.status_label().0, tr("○ 服务断开 · 旧数据", "○ Disconnected · Stale data"));
+        assert!(s.sampled_at.is_some());
+        assert!(s.mini_data().sampled_at.is_none());
+        assert!(s.reconnect_at.is_some());
+        assert!(!s.rule_actions_available());
+        s.toggle_block(&ctx, &s.snap.apps[0].clone());
+        assert!(!s.snap.apps[0].blocked, "断线时不能改旧快照");
+    }
+
+    #[test]
+    fn queued_same_second_snapshots_preserve_terminal_reopen_order() {
+        let ctx = egui::Context::default();
+        let mut s = Sentinel::for_test(Snapshot::default());
+        let tx = fake_link(&mut s);
+        let mut both = snapshot(true);
+        both.apps[0].conn_list = ["A", "B"]
+            .into_iter()
+            .map(|peer| Conn { proto: "tcp".into(), peer: peer.into(), ..Default::default() })
+            .collect();
+        let mut only_b = both.clone();
+        only_b.apps[0].conn_list.remove(0);
+        tx.send(serde_json::to_string(&both).unwrap()).unwrap();
+        frame(&ctx, &mut s, vec![]);
+
+        for snap in [&only_b, &both] {
+            tx.send(serde_json::to_string(snap).unwrap()).unwrap();
+        }
+        frame(&ctx, &mut s, vec![]);
+        let (rows, _) = s.terminal_history.rows(&s.snap.apps[0], false);
+        let peers: Vec<_> = rows.iter().map(|row| row.peer.as_str()).collect();
+        assert_eq!(peers, ["B", "A"], "同一绘制帧里先断开的端点应作为新连接排在末尾");
+    }
+
+    #[test]
+    fn reconnect_waits_for_valid_snapshot_before_enabling_actions() {
+        let mut s = Sentinel::for_test(snapshot(true));
+        s.sampled_at = Some(Instant::now());
+        let tx = fake_link(&mut s);
+        tx.send("not JSON".into()).unwrap();
+        s.pump();
+        assert_eq!(s.feed, Feed::Connecting);
+        assert!(!s.rule_actions_available());
+        assert!(s.mini_data().sampled_at.is_none());
+
+        tx.send(serde_json::to_string(&snapshot(false)).unwrap()).unwrap();
+        s.pump();
+        assert_eq!(s.feed, Feed::ReadOnly);
+        assert_eq!(s.status_label().0, tr("● 已连接 · 只读", "● Connected · Read-only"));
+        assert!(!s.rule_actions_available());
+        assert!(s.mini_data().sampled_at.is_some());
+
+        tx.send(serde_json::to_string(&snapshot(true)).unwrap()).unwrap();
+        s.pump();
+        assert_eq!(s.feed, Feed::Live);
+        assert!(s.rule_actions_available());
+    }
+
+    #[test]
+    fn keyboard_block_updates_only_the_switch_until_service_confirmation() {
+        let ctx = egui::Context::default();
+        let mut s = Sentinel::for_test(Snapshot::default());
+        let tx = fake_link(&mut s);
+        let mut initial = snapshot(true);
+        initial.apps[0].rule_state = Some(crate::model::RuleState::default());
+        tx.send(serde_json::to_string(&initial).unwrap()).unwrap();
+        frame(&ctx, &mut s, vec![]);
+        frame(&ctx, &mut s, vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]);
+        assert_eq!(s.rule_switch_state(&s.snap.apps[0]), (true, true));
+        assert!(!s.snap.apps[0].blocked, "命令送达不表示规则生效");
+        assert!(!s.snap.apps[0].rule_state.as_ref().unwrap().effective);
+        assert!(!s.snap.apps[0].rule_state.as_ref().unwrap().desired);
+        let mut ack = initial;
+        ack.apps[0].blocked = true;
+        let state = ack.apps[0].rule_state.as_mut().unwrap();
+        state.desired = true;
+        state.effective = true;
+        tx.send(serde_json::to_string(&ack).unwrap()).unwrap();
+        frame(&ctx, &mut s, vec![]);
+        assert_eq!(s.rule_switch_state(&s.snap.apps[0]), (true, false));
+        assert!(s.snap.apps[0].blocked);
+    }
+
+    #[test]
+    fn demo_detail_switch_is_local_reversible_and_never_confirms_wfp() {
+        let ctx = egui::Context::default();
+        let mut s = Sentinel::for_test(snapshot(false));
+        s.feed = Feed::Demo;
+        for expected in [true, false] {
+            let app = s.snap.apps[0].clone();
+            s.toggle_block(&ctx, &app);
+            assert_eq!(s.snap.apps[0].blocked, expected);
+            assert_eq!(s.snap.rule_count, usize::from(expected));
+            assert!(s.helper.is_none() && s.snap.apps[0].rule_state.is_none());
+        }
+    }
+
+    #[test]
+    fn detail_switch_shows_pending_in_click_frame_and_rolls_back_on_failure() {
+        use egui::epaint::Shape;
+        let ctx = egui::Context::default();
+        let mut s = Sentinel::for_test(Snapshot::default());
+        let tx = fake_link(&mut s);
+        let mut initial = snapshot(true);
+        initial.apps[0].rule_state = Some(crate::model::RuleState::default());
+        tx.send(serde_json::to_string(&initial).unwrap()).unwrap();
+        let draw = |s: &mut Sentinel, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1180.0, 720.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| { s.pump(); s.draw(ui); });
+            out.textures_delta.clear();
+            out.shapes
+        };
+        draw(&mut s, vec![]);
+        let initial_shapes = draw(&mut s, vec![]);
+        let labels: Vec<_> = initial_shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Text(t) => Some(t.galley.text()), _ => None,
+        }).collect();
+        assert!(!labels.contains(&tr("拦截", "Block")), "详情不能同时绘制第二个拦截按钮");
+        assert!(labels.contains(&tr("网络拦截", "Network blocking")));
+        let track_pos = |shapes: &[egui::epaint::ClippedShape]| {
+            shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Rect(r) if r.rect.size() == vec2(26.0, 14.0) => Some(r.rect.center()),
+                _ => None,
+            }).min_by(|a, b| a.y.total_cmp(&b.y)).expect("详情拦截意图开关")
+        };
+        // 标签和轨道是同一个控件；点击轨道左侧的文字也应触发。
+        let pos = track_pos(&initial_shapes) - vec2(34.0, 0.0);
+        let click = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        let is_on = |shapes: &[egui::epaint::ClippedShape]| {
+            let pos = track_pos(shapes);
+            shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Circle(knob) if knob.radius == 5.0 && (knob.center.y - pos.y).abs() < 1.0
+                    && (knob.center.x - pos.x).abs() < 13.0 => Some(knob.center.x > pos.x),
+                _ => None,
+            }).expect("找到同一位置下的详情开关旋钮")
+        };
+        assert!(!is_on(&initial_shapes));
+        draw(&mut s, vec![egui::Event::PointerMoved(pos), click(true)]);
+        let clicked_shapes = draw(&mut s, vec![click(false)]);
+        assert_eq!(s.rule_switch_state(&s.snap.apps[0]), (true, true));
+        assert!(is_on(&clicked_shapes), "点击帧应实际绘出打开的开关");
+        assert!(clicked_shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+            if t.galley.text() == tr("确认中", "Confirming…"))), "单次 UI 帧必须绘出确认标识");
+        assert!(!s.snap.apps[0].blocked);
+        assert!(!s.snap.apps[0].rule_state.as_ref().unwrap().effective);
+
+        initial.notice = Some("阻断失败：测试拒绝".into());
+        initial.apps[0].rule_state.as_mut().unwrap().error = Some("测试拒绝".into());
+        tx.send(serde_json::to_string(&initial).unwrap()).unwrap();
+        let failure_shapes = draw(&mut s, vec![]);
+        assert_eq!(s.rule_switch_state(&s.snap.apps[0]), (false, false));
+        assert!(!is_on(&failure_shapes), "失败快照应实际绘出关闭的开关");
+        assert_eq!(s.snap.apps[0].rule_state, initial.apps[0].rule_state);
+        assert_eq!(s.notice.as_ref().map(|(text, _)| text.as_str()), initial.notice.as_deref());
+    }
+
+    #[test]
+    fn disconnect_restores_unblock_switch_and_disables_stale_actions() {
+        let ctx = egui::Context::default();
+        let mut s = Sentinel::for_test(Snapshot::default());
+        let tx = fake_link(&mut s);
+        let mut initial = snapshot(true);
+        initial.apps[0].blocked = true;
+        initial.apps[0].rule_state = Some(crate::model::RuleState {
+            desired: true, effective: true, error: None,
+        });
+        tx.send(serde_json::to_string(&initial).unwrap()).unwrap();
+        frame(&ctx, &mut s, vec![]);
+        let key = s.snap.apps[0].key.clone();
+        s.send(&ctx, RuleAction::Unblock.command(key.clone()));
+        assert_eq!(s.rule_switch_state(&s.snap.apps[0]), (false, true));
+        assert!(s.snap.apps[0].blocked);
+        drop(tx);
+        frame(&ctx, &mut s, vec![]);
+        assert_eq!(s.rule_switch_state(&s.snap.apps[0]), (true, false));
+        assert_eq!(s.snap.apps[0].rule_state, initial.apps[0].rule_state);
+        s.send(&ctx, RuleAction::Unblock.command(key));
+        assert_eq!(s.rule_switch_state(&s.snap.apps[0]), (true, false));
+        assert!(!s.rule_actions_available());
     }
 
     #[test]
@@ -3461,6 +3797,16 @@ mod tests {
     ///   有托盘            → 收进托盘
     ///   没托盘但有浮窗    → 也只收起（浮窗就是「还在跑」的证据，不能骗人）
     ///   都没              → 只能真退出（否则没办法把窗口叫回来）
+    #[test]
+    fn mini_without_native_work_area_does_not_guess_a_screen_origin() {
+        let mut app = Sentinel::for_test(Snapshot::default());
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |ui| app.enter_mini(ui.ctx()));
+        output.textures_delta.clear();
+        let root = &output.viewport_output[&egui::ViewportId::ROOT];
+        assert!(!root.commands.iter().any(|c| matches!(c, egui::ViewportCommand::OuterPosition(_))));
+    }
+
     #[test]
     fn close_hides_when_tray_or_mini_mode_exists() {
         let mut app = Sentinel::for_test(Snapshot::default());
@@ -3758,7 +4104,7 @@ mod tests {
         };
         frame(&ctx, &mut s, vec![ev]);
         let (msg, _) = s.notice.clone().expect("回车也该有提示");
-        assert!(msg.contains("授权"), "提示内容不对：{msg}");
+        assert_eq!(msg, tr("服务未连接，无法操作", "Service offline; action unavailable"));
     }
 
     #[test]
