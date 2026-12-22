@@ -1,4 +1,4 @@
-﻿# 天网哨兵 · Windows 版（skynet-firewall-for-Windows）
+﻿# 天网哨兵 · Windows 版（Skynet-Firewall）
 
 <p align="center"><img src="assets/icon-256.png" width="140" alt="Skynet Firewall"></p>
 
@@ -28,7 +28,7 @@
 
 ## 下载与绿色单文件使用
 
-[Releases](https://github.com/Skynet-Club/skynet-firewall/releases/latest) 提供单文件绿色版
+[Releases](https://github.com/Skynet-Club/Skynet-Firewall/releases/latest) 提供单文件绿色版
 **`SkynetFirewall.exe`**（约 7 MB，免安装）：
 
 - 双击即用：界面以普通权限启动；本机没有已安装的服务时，会弹**一次** UAC 由它拉起
