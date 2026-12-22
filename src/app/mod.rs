@@ -38,7 +38,7 @@ const ROW_H: f32 = 38.0;
 const DETAIL_BOTTOM_RESERVED: f32 = 227.0;
 
 /// 灯熄灭时的颜色：深灰。不亮的时候它就只是一个小圆点，不参与表达方向。
-const LAMP_OFF: Color32 = Color32::from_rgb(0x45, 0x45, 0x45);
+const LAMP_OFF: Color32 = theme::LAMP_OFF;
 
 /// 方向灯的脉冲宽度（毫秒）。数据每秒来一次，所以节奏就是「一秒一滴」；
 /// 亮得短（约三分之一秒）才像二极管，亮满一秒就变成常亮指示灯了。
@@ -1607,7 +1607,7 @@ impl Sentinel {
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new("天网哨兵")
-                            .size(13.0)
+                            .size(theme::font::SECTION)
                             .strong()
                             .color(theme::TEXT),
                     );
@@ -1615,7 +1615,7 @@ impl Sentinel {
                     // 颜色必须在绘制前定，而悬停结果绘制后才有——所以用上一帧的
                     // 悬停状态决定这一帧的颜色，差一帧肉眼看不出来。
                     let hot = self.link_hot;
-                    let text = RichText::new("· Skynet.Club").size(11.0).color(if hot {
+                    let text = RichText::new("· Skynet.Club").size(theme::font::SMALL).color(if hot {
                         theme::TEXT
                     } else {
                         theme::FAINT
@@ -1701,7 +1701,7 @@ impl Sentinel {
                 ui.painter().rect_filled(
                     screen,
                     0.0,
-                    Color32::from_rgba_unmultiplied(7, 9, 7, 158),
+                    theme::SCRIM,
                 );
             });
         egui::Area::new(egui::Id::new("consent_modal"))
@@ -1709,7 +1709,7 @@ impl Sentinel {
             .fixed_pos(modal_pos)
             .show(ctx, |ui| {
                 Frame::NONE
-                    .fill(Color32::from_rgb(0x30, 0x34, 0x30))
+                    .fill(theme::MODAL_BG)
                     .stroke(Stroke::new(1.0, theme::WARN.gamma_multiply(0.75)))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(20))
@@ -1720,7 +1720,7 @@ impl Sentinel {
                             ui.add_space(6.0);
                             ui.label(
                                 RichText::new("是否允许该应用上传数据？")
-                                    .size(15.0)
+                                    .size(theme::font::TITLE)
                                     .strong()
                                     .color(theme::TEXT),
                             );
@@ -1736,7 +1736,7 @@ impl Sentinel {
                                     .show(ui, |ui| {
                                         ui.label(
                                             RichText::new("● 已阻断")
-                                                .size(10.5)
+                                                .size(theme::font::LABEL)
                                                 .color(theme::DANGER),
                                         );
                                     });
@@ -1752,7 +1752,7 @@ impl Sentinel {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.label(
                                 RichText::new(app_name)
-                                    .size(13.0)
+                                    .size(theme::font::SECTION)
                                     .strong()
                                     .color(theme::TEXT),
                             );
@@ -1765,7 +1765,7 @@ impl Sentinel {
                                     .show(ui, |ui| {
                                         ui.label(
                                             RichText::new(format!("发布者 {}", p.publisher))
-                                                .size(10.5)
+                                                .size(theme::font::LABEL)
                                                 .color(theme::DIM),
                                         );
                                     });
@@ -1792,7 +1792,7 @@ impl Sentinel {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(detail)
-                                        .size(10.5)
+                                        .size(theme::font::LABEL)
                                         .monospace()
                                         .color(theme::FAINT),
                                 )
@@ -1801,11 +1801,11 @@ impl Sentinel {
                         }
                         ui.add_space(2.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("远端").size(11.0).color(theme::FAINT));
+                            ui.label(RichText::new("远端").size(theme::font::SMALL).color(theme::FAINT));
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(&p.remote)
-                                        .size(11.0)
+                                        .size(theme::font::SMALL)
                                         .monospace()
                                         .color(theme::TEXT),
                                 )
@@ -1834,7 +1834,7 @@ impl Sentinel {
                                     .show(ui, |ui| {
                                         ui.label(
                                             RichText::new(format!("{label} {value}"))
-                                                .size(11.0)
+                                                .size(theme::font::SMALL)
                                                 .color(theme::TEXT),
                                         );
                                     });
@@ -1856,7 +1856,7 @@ impl Sentinel {
                                         .show(ui, |ui| {
                                             ui.label(
                                                 RichText::new("判定")
-                                                    .size(10.0)
+                                                    .size(theme::font::TINY)
                                                     .strong()
                                                     .color(theme::BG),
                                             );
@@ -1868,8 +1868,8 @@ impl Sentinel {
                                         p.reason.as_str()
                                     };
                                     ui.label(
-                                        RichText::new(reason).size(12.0).strong().color(
-                                            Color32::from_rgb(0xff, 0xd5, 0x8a),
+                                        RichText::new(reason).size(theme::font::BODY).strong().color(
+                                            theme::WARN_TEXT,
                                         ),
                                     );
                                 });
@@ -1877,7 +1877,7 @@ impl Sentinel {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new("仅基于行为元数据，未检查加密内容")
-                                .size(10.5)
+                                .size(theme::font::LABEL)
                                 .color(theme::FAINT),
                         );
                         ui.add_space(14.0);
@@ -1891,11 +1891,11 @@ impl Sentinel {
                                     self.rule_actions_available(),
                                     Button::new(
                                         RichText::new("否 / 拦截（默认）")
-                                            .size(12.0)
+                                            .size(theme::font::BODY)
                                             .strong()
-                                            .color(Color32::from_rgb(0xff, 0xd0, 0xd0)),
+                                            .color(theme::DANGER_TEXT),
                                     )
-                                    .fill(Color32::from_rgb(0x47, 0x34, 0x34))
+                                    .fill(theme::DANGER_BG)
                                     .min_size(vec2(deny_w, 34.0)),
                                 )
                                 .clicked()
@@ -1909,7 +1909,7 @@ impl Sentinel {
                                 .add_enabled(
                                     self.rule_actions_available(),
                                     Button::new(
-                                        RichText::new("是 / 允许").size(12.0).color(theme::TEXT),
+                                        RichText::new("是 / 允许").size(theme::font::BODY).color(theme::TEXT),
                                     )
                                     .fill(theme::FIELD)
                                     .min_size(vec2(allow_w, 34.0)),
@@ -1941,10 +1941,10 @@ impl Sentinel {
                     .fill(theme::BG)
                     .inner_margin(Margin::symmetric(16, 12))
                     .show(ui, |ui| {
-                        ui.label(RichText::new("上传授权").size(16.0).strong().color(theme::TEXT));
+                        ui.label(RichText::new("上传授权").size(theme::font::DISPLAY).strong().color(theme::TEXT));
                         ui.label(
                             RichText::new("默认保护：可疑后台上传先拦截，再由你决定是否允许")
-                                .size(11.0)
+                                .size(theme::font::SMALL)
                                 .color(theme::FAINT),
                         );
                         ui.add_space(12.0);
@@ -1958,14 +1958,14 @@ impl Sentinel {
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new(if pending { "待处理请求 · 1" } else { "待处理请求 · 0" })
-                                            .size(12.0)
+                                            .size(theme::font::BODY)
                                             .strong()
                                             .color(theme::TEXT),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.label(
                                             RichText::new(if pending { "有上传请求等待决定" } else { "当前没有待处理请求" })
-                                                .size(11.0)
+                                                .size(theme::font::SMALL)
                                                 .color(if pending { theme::WARN } else { theme::FAINT }),
                                         );
                                     });
@@ -1981,34 +1981,34 @@ impl Sentinel {
                                 ui.set_width(ui.available_width());
                                 ui.label(
                                     RichText::new(format!("授权规则 · {}", rules.len()))
-                                        .size(12.0)
+                                        .size(theme::font::BODY)
                                         .strong()
                                         .color(theme::TEXT),
                                 );
                                 ui.label(
                                     RichText::new("所有“允许 / 拦截”决定都从这里管理；撤销后下一次上传会重新询问。")
-                                        .size(10.5)
+                                        .size(theme::font::LABEL)
                                         .color(theme::FAINT),
                                 );
                                 ui.add_space(6.0);
                                 if rules.is_empty() {
-                                    ui.label(RichText::new("还没有授权规则。").size(11.0).color(theme::FAINT));
+                                    ui.label(RichText::new("还没有授权规则。").size(theme::font::SMALL).color(theme::FAINT));
                                 }
                                 for r in &rules {
                                     ui.separator();
                                     ui.horizontal(|ui| {
-                                        ui.label(RichText::new(&r.app).size(12.0).color(theme::TEXT));
+                                        ui.label(RichText::new(&r.app).size(theme::font::BODY).color(theme::TEXT));
                                         ui.label(
                                             RichText::new(if r.allow { "允许" } else { "拦截" })
-                                                .size(10.5)
+                                                .size(theme::font::LABEL)
                                                 .color(if r.allow { theme::OK } else { theme::DANGER }),
                                         );
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if ui.add_enabled(writable, Button::new(RichText::new("撤销").size(11.0).color(theme::DANGER)).fill(theme::FIELD)).clicked() {
+                                            if ui.add_enabled(writable, Button::new(RichText::new("撤销").size(theme::font::SMALL).color(theme::DANGER)).fill(theme::FIELD)).clicked() {
                                                 cmd = Some(Cmd::PrivacySet { app: r.app.clone(), allow: None });
                                             }
                                             let flip = if r.allow { "改为拦截" } else { "改为允许" };
-                                            if ui.add_enabled(writable, Button::new(RichText::new(flip).size(11.0).color(theme::TEXT)).fill(theme::FIELD)).clicked() {
+                                            if ui.add_enabled(writable, Button::new(RichText::new(flip).size(theme::font::SMALL).color(theme::TEXT)).fill(theme::FIELD)).clicked() {
                                                 cmd = Some(Cmd::PrivacySet { app: r.app.clone(), allow: Some(!r.allow) });
                                             }
                                         });
@@ -2034,7 +2034,7 @@ impl Sentinel {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("传感器活动").size(15.0).color(theme::TEXT));
+                    ui.label(RichText::new("传感器活动").size(theme::font::TITLE).color(theme::TEXT));
                     ui.add_space(8.0);
                     let (txt, color) = if active_total > 0 {
                         (format!("{active_total} 个正在使用"), theme::WARN)
@@ -2043,14 +2043,14 @@ impl Sentinel {
                     } else {
                         ("当前没有应用在用".to_string(), theme::OK)
                     };
-                    ui.label(RichText::new(txt).size(11.0).color(color));
+                    ui.label(RichText::new(txt).size(theme::font::SMALL).color(color));
                 });
                 ui.add_space(2.0);
                 ui.label(
                     RichText::new(
                         "数据源：CapabilityAccessManager ConsentStore（只记录最近一次使用）",
                     )
-                    .size(10.0)
+                    .size(theme::font::TINY)
                     .color(theme::FAINT),
                 );
                 ui.add_space(4.0);
@@ -2124,7 +2124,7 @@ impl Sentinel {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("{} 个应用联网", self.snap.apps.len()))
-                            .size(13.0)
+                            .size(theme::font::SECTION)
                             .strong()
                             .color(theme::TEXT),
                     );
@@ -2167,7 +2167,7 @@ impl Sentinel {
                             let label = if stale { tr("旧规则数", "Last rule count") } else { tr("拦截规则", "Block rules") };
                             ui.label(
                                 RichText::new(format!("{label} {} ", self.snap.rule_count))
-                                    .size(11.0)
+                                    .size(theme::font::SMALL)
                                     .color(theme::WARN),
                             )
                             .on_hover_text(if stale {
@@ -2178,7 +2178,7 @@ impl Sentinel {
                         }
 
                         if self.feed == Feed::Disconnected
-                            && ui.add(Button::new(RichText::new(tr("重连服务", "Reconnect")).size(11.5))
+                            && ui.add(Button::new(RichText::new(tr("重连服务", "Reconnect")).size(theme::font::MONO))
                                 .min_size(vec2(88.0, 24.0))).clicked()
                         {
                             self.reconnect_now(ui.ctx());
@@ -2231,8 +2231,8 @@ impl Sentinel {
                         Feed::Demo => tr("显示模拟流量，不连接服务", "Simulated traffic; no service connection"),
                         Feed::Live => tr("显示实时快照，可修改规则", "Live snapshots; rule changes available"),
                     };
-                    ui.label(RichText::new(dot).size(11.0).color(dot_color)).on_hover_text(hint);
-                    ui.label(RichText::new("·").size(11.0).color(theme::FAINT));
+                    ui.label(RichText::new(dot).size(theme::font::SMALL).color(dot_color)).on_hover_text(hint);
+                    ui.label(RichText::new("·").size(theme::font::SMALL).color(theme::FAINT));
 
                     // 操作反馈不覆盖连接状态灯。
                     let (msg, color) = if let Some((m, c)) = &self.notice {
@@ -2252,14 +2252,14 @@ impl Sentinel {
                         (status.into(), theme::DIM)
                     };
                     ui.add(
-                        egui::Label::new(RichText::new(&msg).size(11.0).color(color)).truncate(),
+                        egui::Label::new(RichText::new(&msg).size(theme::font::SMALL).color(color)).truncate(),
                     );
 
                     // 右：固定说明
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(tr("天网哨兵 · 观测与按应用拦截", "Skynet Firewall · Monitor and block apps"))
-                                .size(11.0)
+                                .size(theme::font::SMALL)
                                 .color(theme::FAINT),
                         );
                     });
@@ -2275,11 +2275,11 @@ impl Sentinel {
         let p = ui.painter().clone();
 
         // 底色 + 底边（Demo：background #1b1e1b；border-bottom #343a34）
-        p.rect_filled(rect, 0.0, Color32::from_rgb(0x1b, 0x1e, 0x1b));
+        p.rect_filled(rect, 0.0, theme::CHART_BG);
         p.rect_stroke(
             rect,
             0.0,
-            Stroke::new(1.0, Color32::from_rgb(0x34, 0x3a, 0x34)),
+            Stroke::new(1.0, theme::CHART_BORDER),
             StrokeKind::Inside,
         );
 
@@ -2295,7 +2295,7 @@ impl Sentinel {
             pos2(rect.left() + 14.0, rect.top() + 8.0),
             Align2::LEFT_TOP,
             "全机流量 · 近 1 分钟",
-            FontId::proportional(12.0),
+            FontId::proportional(theme::font::BODY),
             theme::TEXT,
         );
         let rate_y = rect.top() + 15.0;
@@ -2304,8 +2304,8 @@ impl Sentinel {
             pos2(rect.left() + 146.0, rate_y),
             Align2::LEFT_CENTER,
             &up_text,
-            FontId::monospace(11.5),
-            Color32::from_rgb(0xff, 0x9a, 0x8a),
+            FontId::monospace(theme::font::MONO),
+            theme::UP,
         );
         let up_w = up_text.chars().count() as f32 * 7.0;
         let down_text = format!("↓ {} {}", down.0, down.1);
@@ -2313,8 +2313,8 @@ impl Sentinel {
             pos2(rect.left() + 146.0 + up_w + 14.0, rate_y),
             Align2::LEFT_CENTER,
             &down_text,
-            FontId::monospace(11.5),
-            Color32::from_rgb(0x7f, 0xd9, 0x9a),
+            FontId::monospace(theme::font::MONO),
+            theme::DOWN,
         );
 
         if self.total.up.len() < 10 {
@@ -2322,7 +2322,7 @@ impl Sentinel {
                 pos2(rect.left() + 14.0, rect.top() + 40.0),
                 Align2::LEFT_TOP,
                 "采集中…",
-                FontId::proportional(10.0),
+                FontId::proportional(theme::font::TINY),
                 theme::SEP,
             );
         }
@@ -2384,7 +2384,7 @@ impl Sentinel {
                                 _ => tr("当前没有联网进程", "No networked processes"),
                             }
                         };
-                        ui.label(RichText::new(msg).size(12.0).color(theme::FAINT));
+                        ui.label(RichText::new(msg).size(theme::font::BODY).color(theme::FAINT));
                     });
                     return;
                 }
@@ -2403,11 +2403,11 @@ impl Sentinel {
 
                     // 行底色对齐 Demo：默认透明露底，选中 / 阻断（含叠加）才有底色。
                     let bg = if sel && app.blocked {
-                        Some(Color32::from_rgb(0x44, 0x30, 0x30))
+                        Some(theme::ROW_BLOCKED_SEL)
                     } else if sel {
                         Some(theme::ROW_SEL)
                     } else if app.blocked {
-                        Some(Color32::from_rgb(0x3a, 0x29, 0x29))
+                        Some(theme::ROW_BLOCKED)
                     } else {
                         None
                     };
@@ -2417,7 +2417,7 @@ impl Sentinel {
                     // 底边线：Demo 的 .trow 每行都有 border-bottom #303430。
                     ui.painter().line_segment(
                         [pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
-                        Stroke::new(1.0, Color32::from_rgb(0x30, 0x34, 0x30)),
+                        Stroke::new(1.0, theme::ROW_LINE),
                     );
                     if sel {
                         // 选中行左缘 2px 内阴影（Demo：inset 2px 0 0 var(--green)）。
@@ -2569,25 +2569,25 @@ impl Sentinel {
                         if !pu.upload_allowed {
                             badges.push((RowGlyph::Upload, theme::WARN));
                         } else if pu.upload_limit.is_some() {
-                            badges.push((RowGlyph::Upload, Color32::from_rgb(0x7f, 0xb8, 0xc9)));
+                            badges.push((RowGlyph::Upload, theme::GLYPH_UPLOAD));
                         }
                         if app.conns > 1 {
-                            badges.push((RowGlyph::Link, Color32::from_rgb(0xd9, 0xb8, 0xf0)));
+                            badges.push((RowGlyph::Link, theme::GLYPH_LINK));
                         }
                         for s in &self.snap.sensors {
                             if s.app_name == app.name {
                                 let (glyph, c) = match s.kind {
                                     crate::model::SensorKind::Microphone => {
-                                        (RowGlyph::Mic, Color32::from_rgb(0xe0, 0xa9, 0x4a))
+                                        (RowGlyph::Mic, theme::WARN)
                                     }
                                     crate::model::SensorKind::Camera => {
-                                        (RowGlyph::Camera, Color32::from_rgb(0xe4, 0x8b, 0x8b))
+                                        (RowGlyph::Camera, theme::DANGER)
                                     }
                                     crate::model::SensorKind::Location => {
-                                        (RowGlyph::Location, Color32::from_rgb(0x7f, 0xb2, 0xe5))
+                                        (RowGlyph::Location, theme::GLYPH_LOCATION)
                                     }
                                     crate::model::SensorKind::Accelerometer => {
-                                        (RowGlyph::Accel, Color32::from_rgb(0x9f, 0xd6, 0xa9))
+                                        (RowGlyph::Accel, theme::GLYPH_ACCEL)
                                     }
                                 };
                                 badges.push((glyph, c));
@@ -2684,7 +2684,7 @@ impl Sentinel {
                                 pos2(wave_rect.left(), wave_rect.center().y),
                                 Align2::LEFT_CENTER,
                                 "采样中…",
-                                FontId::proportional(10.0),
+                                FontId::proportional(theme::font::TINY),
                                 theme::SEP,
                             );
                         }
@@ -2786,7 +2786,7 @@ impl Sentinel {
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(&app.name).size(14.0).color(theme::TEXT),
+                                    RichText::new(&app.name).size(theme::font::LARGE).color(theme::TEXT),
                                 )
                                 .truncate(),
                             );
@@ -2823,7 +2823,7 @@ impl Sentinel {
                                 .corner_radius(CornerRadius::same(3))
                                 .inner_margin(Margin::symmetric(5, 1))
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new(label).size(10.5).color(fg));
+                                    ui.label(RichText::new(label).size(theme::font::LABEL).color(fg));
                                 });
                             if app.blocked {
                                 egui::Frame::NONE
@@ -2832,13 +2832,13 @@ impl Sentinel {
                                     .inner_margin(Margin::symmetric(5, 1))
                                     .show(ui, |ui| {
                                         ui.label(
-                                            RichText::new("已拦截").size(10.0).color(theme::DANGER),
+                                            RichText::new("已拦截").size(theme::font::TINY).color(theme::DANGER),
                                         );
                                     });
                             }
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(&sub).size(11.0).color(theme::FAINT),
+                                    RichText::new(&sub).size(theme::font::SMALL).color(theme::FAINT),
                                 )
                                 .truncate(),
                             )
@@ -2849,10 +2849,10 @@ impl Sentinel {
                         let role = crate::procdesc::describe(&app.exe, app.kind);
                         if !role.role.is_empty() {
                             ui.add_space(6.0);
-                            ui.label(RichText::new("作用").size(10.5).color(theme::FAINT));
+                            ui.label(RichText::new("作用").size(theme::font::LABEL).color(theme::FAINT));
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(role.role).size(10.5).color(theme::DIM),
+                                    RichText::new(role.role).size(theme::font::LABEL).color(theme::DIM),
                                 )
                                 .wrap(),
                             );
@@ -2861,7 +2861,7 @@ impl Sentinel {
                             ui.add_space(4.0);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(format!("⚠ {warning}")).size(10.5).color(
+                                    RichText::new(format!("⚠ {warning}")).size(theme::font::LABEL).color(
                                         if role.critical {
                                             theme::DANGER
                                         } else {
@@ -2892,14 +2892,14 @@ impl Sentinel {
                         );
                         rule_status(ui, &app, demo, stale);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(tr("范围：应用双向连接", "Scope: both directions")).size(11.0).color(theme::FAINT));
+                            ui.label(RichText::new(tr("范围：应用双向连接", "Scope: both directions")).size(theme::font::SMALL).color(theme::FAINT));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let can_toggle = (writable || demo) && !pending && primary != RuleAction::RetryUnblock;
                                 if ui.add_enabled_ui(can_toggle, |ui| intent_switch(ui, switch_on)).inner {
                                     rule_req = Some(if switch_on { RuleAction::Unblock } else { RuleAction::Block });
                                 }
                                 if pending {
-                                    ui.label(RichText::new(tr("确认中", "Confirming…")).size(11.0).color(theme::WARN));
+                                    ui.label(RichText::new(tr("确认中", "Confirming…")).size(theme::font::SMALL).color(theme::WARN));
                                 }
                             });
                         });
@@ -2911,7 +2911,7 @@ impl Sentinel {
                         }
                         if !app.blocked {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("长连接").size(11.0).color(theme::FAINT));
+                                ui.label(RichText::new("长连接").size(theme::font::SMALL).color(theme::FAINT));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let mut on = pref.long_conn;
                                     if ui.add_enabled_ui(writable || demo, |ui| toggle_switch(ui, &mut on)).inner {
@@ -2920,13 +2920,13 @@ impl Sentinel {
                                     }
                                     ui.label(
                                         RichText::new(if pref.long_conn { "后台长连接" } else { "已禁止" })
-                                            .size(11.0)
+                                            .size(theme::font::SMALL)
                                             .color(if pref.long_conn { theme::DIM } else { theme::FAINT }),
                                     );
                                 });
                             });
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("上行").size(11.0).color(theme::FAINT));
+                                ui.label(RichText::new("上行").size(theme::font::SMALL).color(theme::FAINT));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     let mut on = pref.upload_allowed;
                                     if ui.add_enabled_ui(writable || demo, |ui| toggle_switch(ui, &mut on)).inner {
@@ -2935,14 +2935,14 @@ impl Sentinel {
                                     }
                                     ui.label(
                                         RichText::new(if pref.upload_allowed { "允许上传" } else { "已禁止上传" })
-                                            .size(11.0)
+                                            .size(theme::font::SMALL)
                                             .color(if pref.upload_allowed { theme::DIM } else { theme::DANGER }),
                                     );
                                 });
                             });
                             if pref.upload_allowed {
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new("上行限速").size(11.0).color(theme::FAINT));
+                                    ui.label(RichText::new("上行限速").size(theme::font::SMALL).color(theme::FAINT));
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         let mut on = pref.upload_limit.is_some();
                                         if ui.add_enabled_ui(writable || demo, |ui| toggle_switch(ui, &mut on)).inner {
@@ -2954,7 +2954,7 @@ impl Sentinel {
                                                 Some(r) => format!("限速 {r} KB/s"),
                                                 None => "不限速".into(),
                                             })
-                                            .size(11.0)
+                                            .size(theme::font::SMALL)
                                             .color(if pref.upload_limit.is_some() { theme::DIM } else { theme::FAINT }),
                                         );
                                     });
@@ -2973,7 +2973,7 @@ impl Sentinel {
                                     });
                                     ui.label(
                                         RichText::new("仅限制上行带宽；握手、ACK 与下行不受影响")
-                                            .size(10.0)
+                                            .size(theme::font::TINY)
                                             .color(theme::FAINT),
                                     );
                                 }
@@ -2994,12 +2994,12 @@ impl Sentinel {
                                     lrect.left_center(),
                                     Align2::LEFT_CENTER,
                                     "进程",
-                                    FontId::proportional(11.0),
+                                    FontId::proportional(theme::font::SMALL),
                                     theme::FAINT,
                                 );
                                 let text = format!("{} 个 · PID {}", app.pids.len(), pid_list(&app.pids));
                                 ui.add(
-                                    egui::Label::new(RichText::new(&text).size(11.0).color(theme::DIM))
+                                    egui::Label::new(RichText::new(&text).size(theme::font::SMALL).color(theme::DIM))
                                         .truncate(),
                                 )
                                 .on_hover_text(&text);
@@ -3087,7 +3087,7 @@ impl Sentinel {
                                 ui.label(
                                     RichText::new(empty_hint)
                                         .monospace()
-                                        .size(11.0)
+                                        .size(theme::font::SMALL)
                                         .color(MATRIX_DIM),
                                 );
                             } else if shown.len() as f32 * CONN_ROW_H <= TERM_BODY_H {

@@ -28,6 +28,113 @@ pub const GREEN: Color32 = Color32::from_rgb(0x9b, 0xc9, 0xa9);
 pub const WARN: Color32 = Color32::from_rgb(0xe0, 0xa9, 0x4a);
 pub const DANGER: Color32 = Color32::from_rgb(0xe4, 0x8b, 0x8b);
 
+// ── 结构 / 面板 ───────────────────────────────────────────────────────────
+/// 列表行底边线（Demo 的 border-bottom #303430）。
+pub const ROW_LINE: Color32 = Color32::from_rgb(0x30, 0x34, 0x30);
+/// 表头底色（Demo 的 .thead #333733）。
+pub const HEADER_BG: Color32 = Color32::from_rgb(0x33, 0x37, 0x33);
+/// 授权弹窗底色（数值与 ROW_LINE 相同，语义是弹窗面）。
+pub const MODAL_BG: Color32 = Color32::from_rgb(0x30, 0x34, 0x30);
+/// 弹窗遮罩 rgba(7,9,7,.62)（Demo 的 .overlay）。等价于 from_rgba_unmultiplied(7,9,7,158)，
+/// 写成预乘常量是因为 from_rgba_unmultiplied 不是 const fn。
+pub const SCRIM: Color32 = Color32::from_rgba_premultiplied(4, 6, 4, 158);
+/// 被拦截行底、被拦截且选中的行底。
+pub const ROW_BLOCKED: Color32 = Color32::from_rgb(0x3a, 0x29, 0x29);
+pub const ROW_BLOCKED_SEL: Color32 = Color32::from_rgb(0x44, 0x30, 0x30);
+/// 分段控件容器底。
+pub const SEG_BG: Color32 = Color32::from_rgb(0x2b, 0x2e, 0x2b);
+/// 激活的 chip / 分段按钮底。
+pub const CHIP_ON: Color32 = Color32::from_rgb(0x4d, 0x53, 0x4d);
+/// 标题栏导航页签激活底（边用 FIELD_BORDER）。
+pub const TAB_ACTIVE: Color32 = Color32::from_rgb(0x48, 0x4e, 0x48);
+
+// ── 状态 / 语义色 ─────────────────────────────────────────────────────────
+/// 上行 / 下行（终端灯、总览速率、连接速率）。上行暖红、下行绿。
+pub const UP: Color32 = Color32::from_rgb(0xff, 0x9a, 0x8a);
+pub const DOWN: Color32 = Color32::from_rgb(0x7f, 0xd9, 0x9a);
+/// 弹窗里理由文字（偏暖的亮黄）。
+pub const WARN_TEXT: Color32 = Color32::from_rgb(0xff, 0xd5, 0x8a);
+/// 危险操作的文字 / 底色（「否 / 拦截」按钮）。
+pub const DANGER_TEXT: Color32 = Color32::from_rgb(0xff, 0xd0, 0xd0);
+pub const DANGER_BG: Color32 = Color32::from_rgb(0x47, 0x34, 0x34);
+/// 危险计数胶囊上的深色字。
+pub const DANGER_BADGE_TEXT: Color32 = Color32::from_rgb(0x1e, 0x11, 0x11);
+/// 标题栏关闭按钮悬停底。
+pub const CLOSE_HOVER: Color32 = Color32::from_rgb(0xc0, 0x3a, 0x3a);
+/// 柔和的绿（链接、开关边、激活 chip 边）。
+pub const GREEN_LINE: Color32 = Color32::from_rgb(0x7f, 0xa8, 0x8c);
+/// 灯的熄灭色。
+pub const LAMP_OFF: Color32 = Color32::from_rgb(0x45, 0x45, 0x45);
+
+// ── 徽标 / 图形 ───────────────────────────────────────────────────────────
+/// 类型徽标的前景（亮）；基准色 app=OK、service=WARN、system=ACCENT。
+pub const BADGE_APP_FG: Color32 = Color32::from_rgb(0xb8, 0xd8, 0xae);
+pub const BADGE_SERVICE_FG: Color32 = Color32::from_rgb(0xe0, 0xc2, 0x7c);
+pub const BADGE_SYSTEM_FG: Color32 = Color32::from_rgb(0xb6, 0xc6, 0xde);
+/// 行内状态徽标：上传受限 / 长连接 / 位置 / 加速度（麦克风用 WARN、摄像头用 DANGER）。
+pub const GLYPH_UPLOAD: Color32 = Color32::from_rgb(0x7f, 0xb8, 0xc9);
+pub const GLYPH_LINK: Color32 = Color32::from_rgb(0xd9, 0xb8, 0xf0);
+pub const GLYPH_LOCATION: Color32 = Color32::from_rgb(0x7f, 0xb2, 0xe5);
+pub const GLYPH_ACCEL: Color32 = Color32::from_rgb(0x9f, 0xd6, 0xa9);
+
+// ── 波形图 ────────────────────────────────────────────────────────────────
+/// 每行的小波形（正常 / 被拦截）；总览图网格、上行线（下行用 GREEN）。
+pub const WAVE: Color32 = Color32::from_rgb(0x7f, 0xa8, 0xd9);
+pub const WAVE_BLOCKED: Color32 = Color32::from_rgb(0xc9, 0x87, 0x87);
+pub const WAVE_GRID: Color32 = Color32::from_rgb(0x25, 0x2b, 0x25);
+pub const WAVE_UP: Color32 = Color32::from_rgb(0x8f, 0xb3, 0xdd);
+/// 全机流量卡片的底与边。
+pub const CHART_BG: Color32 = Color32::from_rgb(0x1b, 0x1e, 0x1b);
+pub const CHART_BORDER: Color32 = Color32::from_rgb(0x34, 0x3a, 0x34);
+
+// ── 开关 / 控件 ───────────────────────────────────────────────────────────
+/// 开关轨道：开（绿）/ 关；旋钮用 TEXT。
+pub const SWITCH_ON: Color32 = Color32::from_rgb(0x6d, 0xa3, 0x7a);
+pub const SWITCH_OFF: Color32 = Color32::from_rgb(0x4c, 0x53, 0x4c);
+/// 限速 chip：激活字色、未激活底。
+pub const CHIP_ACTIVE_FG: Color32 = Color32::from_rgb(0xd9, 0xec, 0xdc);
+pub const CHIP_OFF_BG: Color32 = Color32::from_rgb(0x23, 0x27, 0x23);
+/// 标题栏「哨兵模式」按钮（常态 / 悬停）。
+pub const SENTINEL_BG: Color32 = Color32::from_rgb(0x2f, 0x3b, 0x2f);
+pub const SENTINEL_BORDER: Color32 = Color32::from_rgb(0x52, 0x64, 0x52);
+pub const SENTINEL_FG: Color32 = Color32::from_rgb(0xb9, 0xdf, 0xbf);
+pub const SENTINEL_HOVER_BG: Color32 = Color32::from_rgb(0x37, 0x47, 0x37);
+pub const SENTINEL_HOVER_FG: Color32 = Color32::from_rgb(0xdd, 0xff, 0xe2);
+
+/// 连接终端（Matrix 配色：黑底荧光绿，自成一套；与主界面工程灰刻意分开）。
+pub mod term {
+    use egui::Color32;
+    /// 连接行主文字 / 次级文字 / 底色。
+    pub const TEXT: Color32 = Color32::from_rgb(0xd7, 0xe3, 0xd7);
+    pub const DIM: Color32 = Color32::from_rgb(0x7f, 0x9f, 0x7f);
+    pub const BG: Color32 = Color32::from_rgb(0x10, 0x15, 0x10);
+    /// TCP/UDP 分段开关：激活页签底、外框底、外框边、滑块底、激活/未激活字色、未激活页签底。
+    /// 滑块边 = OK × 0.45。
+    pub const TAB_ON: Color32 = Color32::from_rgb(0x28, 0x36, 0x1e);
+    pub const SWITCH_BG: Color32 = Color32::from_rgb(0x15, 0x1a, 0x15);
+    pub const SWITCH_BORDER: Color32 = Color32::from_rgb(0x25, 0x2c, 0x25);
+    pub const THUMB: Color32 = Color32::from_rgb(0x26, 0x33, 0x29);
+    pub const TAB_ON_TEXT: Color32 = Color32::from_rgb(0xd5, 0xec, 0xda);
+    pub const TAB_OFF_TEXT: Color32 = Color32::from_rgb(0x73, 0x7d, 0x73);
+    pub const TAB_OFF_BG: Color32 = Color32::from_rgb(0x1e, 0x1e, 0x1e);
+}
+
+/// 全部字号（逻辑像素）。界面里一律引用这里，不散写数字。
+pub mod font {
+    pub const MICRO: f32 = 8.0;
+    pub const MINI: f32 = 9.5;
+    pub const TINY: f32 = 10.0;
+    pub const LABEL: f32 = 10.5;
+    pub const SMALL: f32 = 11.0;
+    pub const MONO: f32 = 11.5;
+    pub const BODY: f32 = 12.0;
+    pub const SECTION: f32 = 13.0;
+    pub const SUBHEAD: f32 = 13.5;
+    pub const LARGE: f32 = 14.0;
+    pub const TITLE: f32 = 15.0;
+    pub const DISPLAY: f32 = 16.0;
+}
+
 /// 系统里可能存在的 CJK 字体，按优先级。自带字体文件是后面的事（跨平台打包时再内嵌）。
 const CJK_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -76,11 +183,11 @@ pub fn install(ctx: &Context) {
 
         style.visuals = v;
         style.text_styles = [
-            (TextStyle::Small, FontId::proportional(10.5)),
-            (TextStyle::Body, FontId::proportional(12.0)),
-            (TextStyle::Button, FontId::proportional(12.0)),
-            (TextStyle::Heading, FontId::proportional(13.5)),
-            (TextStyle::Monospace, FontId::monospace(11.5)),
+            (TextStyle::Small, FontId::proportional(font::LABEL)),
+            (TextStyle::Body, FontId::proportional(font::BODY)),
+            (TextStyle::Button, FontId::proportional(font::BODY)),
+            (TextStyle::Heading, FontId::proportional(font::SUBHEAD)),
+            (TextStyle::Monospace, FontId::monospace(font::MONO)),
         ]
         .into();
         style.spacing.item_spacing = egui::vec2(8.0, 5.0);

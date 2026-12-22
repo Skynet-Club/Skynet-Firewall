@@ -11,6 +11,7 @@
 //!
 //! 这里只负责画。数据由主界面按帧算好交进来，切换动作也由主界面执行。
 
+use crate::theme;
 use egui::{pos2, vec2, Align2, Color32, FontId, Painter, Rect, Stroke, Ui};
 use std::time::{Duration, Instant};
 
@@ -54,7 +55,7 @@ pub const FOOT_COLOR: Color32 = Color32::from_rgb(0x2d, 0x8a, 0x4c);
 /// 采样频率因数据源而异；显示实际点数，不把演示、断线或积累中的曲线报成 60s 实况。
 pub fn paint_footer(p: &Painter, rect: Rect, status: &str, tone: Color32, samples: usize) {
     let label = format!("{status} · {samples} {}", crate::i18n::tr("采样点", "samples"));
-    p.text(rect.left_bottom(), Align2::LEFT_BOTTOM, label, FontId::monospace(9.5), tone);
+    p.text(rect.left_bottom(), Align2::LEFT_BOTTOM, label, FontId::monospace(theme::font::MINI), tone);
 }
 
 /// 火柴盒要显示的那几个数。
@@ -182,7 +183,7 @@ pub fn paint(
             Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
     p.text(pos2(left + 21.0, top + 11.0), Align2::LEFT_CENTER,
-        "SENTINEL", FontId::monospace(10.0), mx::SECONDARY);
+        "SENTINEL", FontId::monospace(theme::font::TINY), mx::SECONDARY);
 
     let age = d.sampled_at.map(|sampled| sampled.elapsed());
     let up_level = lamp_level(d.up_bps, age);
@@ -197,15 +198,15 @@ pub fn paint(
     ] {
         let (value, unit) = rate_parts(rate);
         p.circle_filled(pos2(x + 2.0, cy), 1.7 + 0.8 * level, color.gamma_multiply(0.22 + 0.78 * level));
-        p.text(pos2(x + 7.0, cy), Align2::LEFT_CENTER, arrow, FontId::monospace(11.0), color);
+        p.text(pos2(x + 7.0, cy), Align2::LEFT_CENTER, arrow, FontId::monospace(theme::font::SMALL), color);
         p.text(pos2(x + 17.0, cy), Align2::LEFT_CENTER, value, FontId::monospace(NUM_SIZE), color);
-        p.text(pos2(x + 66.0, cy + 1.0), Align2::LEFT_CENTER, unit, FontId::monospace(9.5), mx::SECONDARY);
+        p.text(pos2(x + 66.0, cy + 1.0), Align2::LEFT_CENTER, unit, FontId::monospace(theme::font::MINI), mx::SECONDARY);
     }
     let sep = left + SEP_DX;
     p.line_segment([pos2(sep, cy - 6.5), pos2(sep, cy + 6.5)], Stroke::new(1.0, mx::DIVIDER));
     if d.blocked > 0 {
         let label = if d.blocked > 999 { "999+".into() } else { d.blocked.to_string() };
-        let count = p.layout_no_wrap(label, FontId::monospace(10.5), mx::ALERT);
+        let count = p.layout_no_wrap(label, FontId::monospace(theme::font::LABEL), mx::ALERT);
         let width = 20.0 + count.size().x;
         let badge = Rect::from_min_size(pos2(rect.right() - width, cy - 9.0), vec2(width, 18.0));
         p.rect_stroke(badge, 3, Stroke::new(1.0, mx::ALERT.gamma_multiply(0.45)), egui::StrokeKind::Inside);
@@ -218,7 +219,7 @@ pub fn paint(
     }
 
     let app_y = top + 55.0;
-    let font = FontId::monospace(10.5);
+    let font = FontId::monospace(theme::font::LABEL);
     let label = p.text(pos2(left, app_y), Align2::LEFT_CENTER, crate::i18n::tr("最忙", "Top"), font.clone(), mx::SECONDARY);
     let start = label.right() + 7.0;
     if d.top_name.is_empty() || d.top_bps < 1.0 {

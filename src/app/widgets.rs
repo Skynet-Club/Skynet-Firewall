@@ -68,7 +68,7 @@ pub(crate) fn cell_num(ui: &Ui, x: f32, y: f32, w: f32, text: &str, color: Color
         pos2(x + w, y),
         Align2::RIGHT_CENTER,
         text,
-        FontId::monospace(10.5),
+        FontId::monospace(theme::font::LABEL),
         color,
     );
 }
@@ -79,7 +79,7 @@ pub(crate) fn cell_num(ui: &Ui, x: f32, y: f32, w: f32, text: &str, color: Color
 /// 再点一次回到默认的累计流量顺序。
 pub(crate) fn header_row(ui: &mut Ui, cols: Cols, sort: SortBy) -> Option<SortBy> {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 31.0), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(0x33, 0x37, 0x33));
+    ui.painter().rect_filled(rect, 0.0, theme::HEADER_BG);
     let y = rect.center().y;
     let base = rect.left();
     let mut clicked = None;
@@ -102,7 +102,7 @@ pub(crate) fn header_row(ui: &mut Ui, cols: Cols, sort: SortBy) -> Option<SortBy
         };
         let px = if right { base + x + w - 6.0 } else { base + x };
         ui.painter()
-            .text(pos2(px, y), align, label, FontId::proportional(11.0), color);
+            .text(pos2(px, y), align, label, FontId::proportional(theme::font::SMALL), color);
 
         if let Some(target) = col {
             // 可点列整段都是热区，不用瞄准文字
@@ -133,7 +133,7 @@ pub(crate) fn header_row(ui: &mut Ui, cols: Cols, sort: SortBy) -> Option<SortBy
         pos2(base + cols.wave_x, y),
         Align2::LEFT_CENTER,
         tr(table::WAVE_HINT, "Traffic in the last minute"),
-        FontId::proportional(11.0),
+        FontId::proportional(theme::font::SMALL),
         theme::FAINT,
     );
     clicked
@@ -156,18 +156,18 @@ pub(crate) fn kind_style(kind: AppKind) -> (&'static str, Color32, Color32) {
     match kind {
         AppKind::App => (
             tr(kind::APP, "App"),
-            Color32::from_rgb(0xb8, 0xd8, 0xae),
-            Color32::from_rgb(0x8f, 0xc9, 0x9b),
+            theme::BADGE_APP_FG,
+            theme::OK,
         ),
         AppKind::Service => (
             tr(kind::SERVICE, "Service"),
-            Color32::from_rgb(0xe0, 0xc2, 0x7c),
-            Color32::from_rgb(0xe0, 0xa9, 0x4a),
+            theme::BADGE_SERVICE_FG,
+            theme::WARN,
         ),
         AppKind::System => (
             tr(kind::SYSTEM, "System"),
-            Color32::from_rgb(0xb6, 0xc6, 0xde),
-            Color32::from_rgb(0x91, 0xb6, 0xe2),
+            theme::BADGE_SYSTEM_FG,
+            theme::ACCENT,
         ),
     }
 }
@@ -175,7 +175,7 @@ pub(crate) fn kind_style(kind: AppKind) -> (&'static str, Color32, Color32) {
 /// 表格行里的紧凑类型徽标。返回它占用的宽度（含徽标本身）。
 pub(crate) fn kind_badge(ui: &Ui, kind: AppKind, x: f32, y: f32) -> f32 {
     let (label, fg, base) = kind_style(kind);
-    let font = FontId::proportional(10.5);
+    let font = FontId::proportional(theme::font::LABEL);
     let tw = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), fg)
@@ -220,9 +220,9 @@ pub(crate) fn sparkline(ui: &Ui, rect: Rect, up: &[f64], down: &[f64], blocked: 
     let painter = ui.painter();
     // Demo 的 .wave：单条折线，正常蓝 #7fa8d9，被拦截红 #c98787。
     let color = if blocked {
-        Color32::from_rgb(0xc9, 0x87, 0x87)
+        theme::WAVE_BLOCKED
     } else {
-        Color32::from_rgb(0x7f, 0xa8, 0xd9)
+        theme::WAVE
     };
     let max = up
         .iter()
@@ -253,7 +253,7 @@ pub(crate) fn sparkline(ui: &Ui, rect: Rect, up: &[f64], down: &[f64], blocked: 
 /// 绝对数在上面一行用等宽字写着，两边各司其职。
 pub(crate) fn traffic_chart(p: &egui::Painter, rect: Rect, up: &[f64], down: &[f64]) {
     // 网格：Demo 用 33×23 的十字网格（在 1000×116 的 viewBox 里），换算到实际卡片。
-    let grid = Color32::from_rgb(0x25, 0x2b, 0x25);
+    let grid = theme::WAVE_GRID;
     let cell_w = rect.width() / 30.0;
     let cell_h = rect.height() / 5.0;
     let mut gx = rect.left();
@@ -285,8 +285,8 @@ pub(crate) fn traffic_chart(p: &egui::Painter, rect: Rect, up: &[f64], down: &[f
 
     // Demo 的 polyline：上行 #8fb3dd 宽 1.4，下行 #9bc9a9 宽 1.2。
     for (vals, color, width) in [
-        (up, Color32::from_rgb(0x8f, 0xb3, 0xdd), 1.4_f32),
-        (down, Color32::from_rgb(0x9b, 0xc9, 0xa9), 1.2_f32),
+        (up, theme::WAVE_UP, 1.4_f32),
+        (down, theme::GREEN, 1.2_f32),
     ] {
         let n = vals.len();
         if n < 2 {
@@ -469,7 +469,7 @@ pub(crate) fn paint_action_icon(p: &egui::Painter, r: Rect, icon: ActionIcon, co
 /// 不用 `Button` 是因为要把图标和文字当成一组固定间距排版：`Button` 的图文混排
 /// 会各自加 padding，两个按钮的图标位置对不齐。
 pub(crate) fn action_button(ui: &mut Ui, icon: ActionIcon, label: &str, fg: Color32, hint: &str) -> bool {
-    let font = FontId::proportional(11.5);
+    let font = FontId::proportional(theme::font::MONO);
     let tw = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), fg)
@@ -518,7 +518,7 @@ pub(crate) fn win_button(ui: &mut Ui, kind: WinBtn) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 26.0), Sense::click());
     let bg = if resp.hovered() {
         if kind == WinBtn::Close {
-            Color32::from_rgb(0xc0, 0x3a, 0x3a)
+            theme::CLOSE_HOVER
         } else {
             theme::ROW_HOVER
         }
@@ -593,9 +593,9 @@ pub(crate) fn toggle_switch(ui: &mut Ui, on: &mut bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 14.0), Sense::click());
     let t = ui.ctx().animate_bool(resp.id, *on);
     let track = if *on {
-        Color32::from_rgb(0x6d, 0xa3, 0x7a)
+        theme::SWITCH_ON
     } else {
-        Color32::from_rgb(0x4c, 0x53, 0x4c)
+        theme::SWITCH_OFF
     };
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(7), track);
@@ -604,7 +604,7 @@ pub(crate) fn toggle_switch(ui: &mut Ui, on: &mut bool) -> bool {
     p.circle_filled(
         pos2(x, rect.center().y),
         knob_r,
-        Color32::from_rgb(0xee, 0xf2, 0xee),
+        theme::TEXT,
     );
     resp.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *on, tr(common::SWITCH, "Toggle"))
@@ -629,7 +629,7 @@ pub(crate) fn fmt_duration(secs: u64) -> String {
 
 /// 标题栏导航页签（Demo 的 .navtab）：28px 高，active 灰绿底 + 边框，可选红底计数胶囊。
 pub(crate) fn navtab(ui: &mut Ui, label: &str, active: bool, badge: Option<&str>) -> bool {
-    let font = FontId::proportional(12.0);
+    let font = FontId::proportional(theme::font::BODY);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font.clone(), theme::TEXT);
@@ -641,15 +641,15 @@ pub(crate) fn navtab(ui: &mut Ui, label: &str, active: bool, badge: Option<&str>
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     let p = ui.painter();
     if active {
-        p.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(0x48, 0x4e, 0x48));
+        p.rect_filled(rect, CornerRadius::same(4), theme::TAB_ACTIVE);
         p.rect_stroke(
             rect,
             CornerRadius::same(4),
-            Stroke::new(1.0, Color32::from_rgb(0x5b, 0x62, 0x5b)),
+            Stroke::new(1.0, theme::FIELD_BORDER),
             StrokeKind::Inside,
         );
     } else if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(4), Color32::from_rgb(0x41, 0x46, 0x41));
+        p.rect_filled(rect, CornerRadius::same(4), theme::FIELD);
     }
     let fg = if active || resp.hovered() { theme::TEXT } else { theme::DIM };
     p.galley(
@@ -665,8 +665,8 @@ pub(crate) fn navtab(ui: &mut Ui, label: &str, active: bool, badge: Option<&str>
             badge_rect.center(),
             Align2::CENTER_CENTER,
             b,
-            FontId::monospace(11.0),
-            Color32::from_rgb(0x1e, 0x11, 0x11),
+            FontId::monospace(theme::font::SMALL),
+            theme::DANGER_BADGE_TEXT,
         );
     }
     if resp.hovered() {
@@ -685,15 +685,15 @@ pub(crate) fn sentinel_button(ui: &mut Ui) -> bool {
     let hovered = resp.hovered();
     let (bg, border, fg) = if hovered {
         (
-            Color32::from_rgb(0x37, 0x47, 0x37),
-            Color32::from_rgb(0x7f, 0xa8, 0x8c),
-            Color32::from_rgb(0xdd, 0xff, 0xe2),
+            theme::SENTINEL_HOVER_BG,
+            theme::GREEN_LINE,
+            theme::SENTINEL_HOVER_FG,
         )
     } else {
         (
-            Color32::from_rgb(0x2f, 0x3b, 0x2f),
-            Color32::from_rgb(0x52, 0x64, 0x52),
-            Color32::from_rgb(0xb9, 0xdf, 0xbf),
+            theme::SENTINEL_BG,
+            theme::SENTINEL_BORDER,
+            theme::SENTINEL_FG,
         )
     };
     p.rect_filled(rect, CornerRadius::same(4), bg);
@@ -711,7 +711,7 @@ pub(crate) fn sentinel_button(ui: &mut Ui) -> bool {
         pos2(rect.left() + 20.0, rect.center().y),
         Align2::LEFT_CENTER,
         tr(sentinel::MODE, "Sentinel"),
-        FontId::proportional(11.5),
+        FontId::proportional(theme::font::MONO),
         fg,
     );
     if hovered {
@@ -725,7 +725,7 @@ pub(crate) fn sentinel_button(ui: &mut Ui) -> bool {
 pub(crate) fn seg_group(ui: &mut Ui, options: &[(&str, bool)]) -> Option<usize> {
     let mut clicked = None;
     Frame::NONE
-        .fill(Color32::from_rgb(0x2b, 0x2e, 0x2b))
+        .fill(theme::SEG_BG)
         .stroke(Stroke::new(1.0, theme::SEP))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::same(2))
@@ -734,12 +734,12 @@ pub(crate) fn seg_group(ui: &mut Ui, options: &[(&str, bool)]) -> Option<usize> 
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for (i, (label, active)) in options.iter().enumerate() {
                     let (fg, fill) = if *active {
-                        (theme::TEXT, Color32::from_rgb(0x4d, 0x53, 0x4d))
+                        (theme::TEXT, theme::CHIP_ON)
                     } else {
                         (theme::DIM, Color32::TRANSPARENT)
                     };
                     let resp = ui.add(
-                        Button::new(RichText::new(*label).size(12.0).color(fg))
+                        Button::new(RichText::new(*label).size(theme::font::BODY).color(fg))
                             .fill(fill)
                             .corner_radius(CornerRadius::same(3))
                             .min_size(vec2(0.0, 24.0)),
@@ -765,15 +765,15 @@ pub(crate) fn seg_group(ui: &mut Ui, options: &[(&str, bool)]) -> Option<usize> 
 pub(crate) fn limit_chip(ui: &mut Ui, label: &str, active: bool) -> bool {
     let (fg, fill, border) = if active {
         (
-            Color32::from_rgb(0xd9, 0xec, 0xdc),
-            Color32::from_rgb(0x8f, 0xc9, 0x9b).gamma_multiply(0.16),
-            Color32::from_rgb(0x7f, 0xa8, 0x8c),
+            theme::CHIP_ACTIVE_FG,
+            theme::OK.gamma_multiply(0.16),
+            theme::GREEN_LINE,
         )
     } else {
-        (theme::FAINT, Color32::from_rgb(0x23, 0x27, 0x23), theme::SEP)
+        (theme::FAINT, theme::CHIP_OFF_BG, theme::SEP)
     };
     let resp = ui.add(
-        Button::new(RichText::new(label).monospace().size(10.5).color(fg))
+        Button::new(RichText::new(label).monospace().size(theme::font::LABEL).color(fg))
             .fill(fill)
             .stroke(Stroke::new(1.0, border))
             .corner_radius(CornerRadius::same(4))
@@ -789,12 +789,12 @@ pub(crate) fn filter_chip(ui: &mut Ui, label: &str, on: &mut bool) {
 /// 工具栏的筛选 chip（Demo 的 .chip）：26px 高、灰底 + 细边，active 提亮 + 蓝边。
 pub(crate) fn filter_chip_hint(ui: &mut Ui, label: &str, on: &mut bool, hint: Option<&str>) {
     let (fg, fill, border) = if *on {
-        (theme::TEXT, Color32::from_rgb(0x4d, 0x53, 0x4d), theme::ACCENT)
+        (theme::TEXT, theme::CHIP_ON, theme::ACCENT)
     } else {
         (theme::DIM, theme::FIELD, theme::SEP)
     };
     let resp = ui.add(
-        Button::new(RichText::new(label).size(12.0).color(fg))
+        Button::new(RichText::new(label).size(theme::font::BODY).color(fg))
             .fill(fill)
             .stroke(Stroke::new(1.0, border))
             .corner_radius(CornerRadius::same(4))

@@ -14,13 +14,13 @@ use egui::{
 
 // 连接终端的 Matrix 配色：黑底荧光绿。三档亮度区分「数据 / 端口 / 状态」，
 // 全用同一档会糊成一片，全是亮绿又刺眼。
-pub(crate) const MATRIX: Color32 = Color32::from_rgb(0xd7, 0xe3, 0xd7);
-pub(crate) const MATRIX_DIM: Color32 = Color32::from_rgb(0x7f, 0x9f, 0x7f);
-pub(crate) const MATRIX_BG: Color32 = Color32::from_rgb(0x10, 0x15, 0x10);
-pub(crate) const MATRIX_TAB_ON: Color32 = Color32::from_rgb(0x28, 0x36, 0x1e);
+pub(crate) const MATRIX: Color32 = theme::term::TEXT;
+pub(crate) const MATRIX_DIM: Color32 = theme::term::DIM;
+pub(crate) const MATRIX_BG: Color32 = theme::term::BG;
+pub(crate) const MATRIX_TAB_ON: Color32 = theme::term::TAB_ON;
 /// 终端行 / 方向灯的方向色：上行红、下行绿（跟 UI Demo 对齐）。
-pub(crate) const TERM_UP: Color32 = Color32::from_rgb(0xff, 0x9a, 0x8a);
-pub(crate) const TERM_DOWN: Color32 = Color32::from_rgb(0x7f, 0xd9, 0x9a);
+pub(crate) const TERM_UP: Color32 = theme::UP;
+pub(crate) const TERM_DOWN: Color32 = theme::DOWN;
 
 /// 详情卡里的「终端」窗体：比面板深一档的底（对齐 Demo 的 .terminal-panel，无描边，
 /// 顶部的分割线由上面的 separator 给出），靠等宽字体和紧行距成像。
@@ -48,8 +48,8 @@ pub(crate) fn proto_switch(ui: &mut Ui, tab: ConnTab, tcp_n: usize, udp_n: usize
     p.rect(
         rect,
         CornerRadius::same(4),
-        Color32::from_rgb(0x15, 0x1a, 0x15),
-        Stroke::new(1.0, Color32::from_rgb(0x25, 0x2c, 0x25)),
+        theme::term::SWITCH_BG,
+        Stroke::new(1.0, theme::term::SWITCH_BORDER),
         StrokeKind::Inside,
     );
 
@@ -62,8 +62,8 @@ pub(crate) fn proto_switch(ui: &mut Ui, tab: ConnTab, tcp_n: usize, udp_n: usize
     p.rect(
         thumb,
         CornerRadius::same(3),
-        Color32::from_rgb(0x26, 0x33, 0x29),
-        Stroke::new(1.0, Color32::from_rgb(0x8f, 0xc9, 0x9b).gamma_multiply(0.45)),
+        theme::term::THUMB,
+        Stroke::new(1.0, theme::OK.gamma_multiply(0.45)),
         StrokeKind::Inside,
     );
 
@@ -80,13 +80,13 @@ pub(crate) fn proto_switch(ui: &mut Ui, tab: ConnTab, tcp_n: usize, udp_n: usize
         );
         let hovered = hover_pos.is_some_and(|hp| seg_rect.contains(hp));
         let fg = if *tab_i == tab {
-            Color32::from_rgb(0xd5, 0xec, 0xda)
+            theme::term::TAB_ON_TEXT
         } else if hovered {
             theme::TEXT
         } else {
-            Color32::from_rgb(0x73, 0x7d, 0x73)
+            theme::term::TAB_OFF_TEXT
         };
-        let font = FontId::monospace(10.5);
+        let font = FontId::monospace(theme::font::LABEL);
         let g = p.layout_no_wrap(label.clone(), font.clone(), fg);
         p.galley(seg_rect.center() - vec2(g.size().x / 2.0, g.size().y / 2.0), g, fg);
     }
@@ -128,9 +128,9 @@ pub(crate) fn term_dir_button(ui: &mut Ui, dir: Dir, on: bool, color: Color32, o
         }
     } else {
         (
-            Color32::from_rgb(0x73, 0x7d, 0x73),
-            Color32::from_rgb(0x15, 0x1a, 0x15),
-            Color32::from_rgb(0x25, 0x2c, 0x25),
+            theme::term::TAB_OFF_TEXT,
+            theme::term::SWITCH_BG,
+            theme::term::SWITCH_BORDER,
         )
     };
     p.rect(
@@ -142,7 +142,7 @@ pub(crate) fn term_dir_button(ui: &mut Ui, dir: Dir, on: bool, color: Color32, o
     );
 
     let label = rate_label(dir, observed);
-    let font = FontId::monospace(10.5);
+    let font = FontId::monospace(theme::font::LABEL);
     let g = p.layout_no_wrap(label.to_owned(), font.clone(), fg);
     let led_r = 2.5;
     // 灯 + 4px 缝 + 文字整体居中。
@@ -187,13 +187,13 @@ pub(crate) fn tab_button(ui: &mut Ui, name: &str, n: usize, active: bool, w: f32
     let (fg, fill) = if active {
         (MATRIX, MATRIX_TAB_ON)
     } else {
-        (theme::FAINT, Color32::from_rgb(0x1e, 0x1e, 0x1e))
+        (theme::FAINT, theme::term::TAB_OFF_BG)
     };
     ui.add(
         Button::new(
             RichText::new(format!("{name} {n}"))
                 .monospace()
-                .size(10.5)
+                .size(theme::font::LABEL)
                 .color(fg),
         )
         .fill(fill)
@@ -388,7 +388,7 @@ pub(crate) fn conn_row(ui: &mut Ui, c: &Conn, dirs: ConnDirs) {
         TERM_DOWN
     };
 
-    let mono = FontId::monospace(10.0);
+    let mono = FontId::monospace(theme::font::TINY);
     // 箭头两个 ASCII 字符的宽，对端截断时要给它让位。
     let arrow_w = 2.0 * char_w('-', 10.0);
     p.text(pos2(x, cy), Align2::LEFT_CENTER, port, mono.clone(), main);
@@ -433,11 +433,11 @@ pub(crate) fn kv(ui: &mut Ui, key: &str, value: &str) {
             lrect.left_center(),
             Align2::LEFT_CENTER,
             key,
-            FontId::proportional(11.0),
+            FontId::proportional(theme::font::SMALL),
             theme::FAINT,
         );
         // 长路径必须截断，完整值放悬停提示里。
-        ui.add(egui::Label::new(RichText::new(value).size(11.0).color(theme::DIM)).truncate())
+        ui.add(egui::Label::new(RichText::new(value).size(theme::font::SMALL).color(theme::DIM)).truncate())
             .on_hover_text(value);
     });
 }

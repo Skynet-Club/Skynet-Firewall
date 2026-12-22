@@ -15,18 +15,18 @@ pub(super) fn labeled_switch(
 ) -> bool {
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), egui::FontId::proportional(11.0), label_color);
+        .layout_no_wrap(label.to_owned(), egui::FontId::proportional(theme::font::SMALL), label_color);
     let (hit, response) = ui.allocate_exact_size(vec2(galley.size().x + 38.0, 24.0), Sense::click());
     let rect = egui::Rect::from_center_size(pos2(hit.right() - 13.0, hit.center().y), vec2(26.0, 14.0));
     ui.painter().galley(pos2(hit.left() + 3.0, hit.center().y - galley.size().y / 2.0), galley, label_color);
     let (track, knob_x) = if on {
-        (Color32::from_rgb(0x6d, 0xa3, 0x7a), rect.right() - 7.0)
+        (theme::SWITCH_ON, rect.right() - 7.0)
     } else {
-        (Color32::from_rgb(0x4c, 0x53, 0x4c), rect.left() + 7.0)
+        (theme::SWITCH_OFF, rect.left() + 7.0)
     };
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(7), track);
-    painter.circle_filled(pos2(knob_x, rect.center().y), 5.0, Color32::from_rgb(0xee, 0xf2, 0xee));
+    painter.circle_filled(pos2(knob_x, rect.center().y), 5.0, theme::TEXT);
     response.widget_info(|| WidgetInfo::selected(
         WidgetType::Checkbox,
         response.enabled(),
@@ -122,7 +122,7 @@ pub(super) fn rule_status(ui: &mut Ui, app: &AppNet, demo: bool, stale: bool) {
     if stale {
         ui.label(
             RichText::new(tr("上次快照", "Last snapshot"))
-                .size(10.5)
+                .size(theme::font::LABEL)
                 .color(theme::WARN),
         );
     }
@@ -140,7 +140,7 @@ pub(super) fn rule_status(ui: &mut Ui, app: &AppNet, demo: bool, stale: bool) {
         if let Some(error) = &state.error {
             ui.add(egui::Label::new(
                 RichText::new(format!("{}: {error}", tr("规则错误", "Rule error")))
-                    .size(10.5)
+                    .size(theme::font::LABEL)
                     .color(theme::DANGER),
             ).wrap());
         }

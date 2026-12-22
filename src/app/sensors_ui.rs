@@ -17,7 +17,7 @@ pub(crate) fn sensor_card(ui: &mut Ui, kind: SensorKind, snap: &Snapshot, now: u
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(kind.label()).size(13.0).color(theme::TEXT));
+                ui.label(RichText::new(kind.label()).size(theme::font::SECTION).color(theme::TEXT));
                 ui.add_space(6.0);
                 let (badge, color) = if any_active {
                     ("使用中", theme::DANGER)
@@ -26,11 +26,11 @@ pub(crate) fn sensor_card(ui: &mut Ui, kind: SensorKind, snap: &Snapshot, now: u
                 } else {
                     ("最近使用", theme::FAINT)
                 };
-                ui.label(RichText::new(badge).size(10.0).color(color));
+                ui.label(RichText::new(badge).size(theme::font::TINY).color(color));
                 if kind == SensorKind::Location {
                     ui.label(
                         RichText::new("可能是 Wi-Fi/IP 定位，不一定是 GPS")
-                            .size(10.0)
+                            .size(theme::font::TINY)
                             .color(theme::FAINT),
                     );
                 }
@@ -39,7 +39,7 @@ pub(crate) fn sensor_card(ui: &mut Ui, kind: SensorKind, snap: &Snapshot, now: u
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new("没有检测到应用使用记录")
-                        .size(11.0)
+                        .size(theme::font::SMALL)
                         .color(theme::FAINT),
                 );
                 return;
@@ -52,28 +52,28 @@ pub(crate) fn sensor_card(ui: &mut Ui, kind: SensorKind, snap: &Snapshot, now: u
                     } else {
                         theme::FAINT
                     };
-                    ui.label(RichText::new("●").size(8.0).color(dot));
+                    ui.label(RichText::new("●").size(theme::font::MICRO).color(dot));
                     ui.label(
                         RichText::new(if u.app_name.is_empty() {
                             "未知应用"
                         } else {
                             &u.app_name
                         })
-                        .size(12.0)
+                        .size(theme::font::BODY)
                         .color(theme::TEXT),
                     );
                     if !u.publisher.is_empty() {
-                        ui.label(RichText::new(&u.publisher).size(10.0).color(theme::FAINT));
+                        ui.label(RichText::new(&u.publisher).size(theme::font::TINY).color(theme::FAINT));
                     }
                     if let Some(pid) = u.pid {
                         ui.label(
                             RichText::new(format!("PID {pid}"))
-                                .size(10.0)
+                                .size(theme::font::TINY)
                                 .color(theme::FAINT),
                         );
                     }
                     if !u.user.is_empty() {
-                        ui.label(RichText::new(&u.user).size(10.0).color(theme::FAINT));
+                        ui.label(RichText::new(&u.user).size(theme::font::TINY).color(theme::FAINT));
                     }
                     let text = if u.active {
                         format!("持续 {}", fmt_duration(now.saturating_sub(u.started_at)))
@@ -87,7 +87,7 @@ pub(crate) fn sensor_card(ui: &mut Ui, kind: SensorKind, snap: &Snapshot, now: u
                     } else {
                         format!("{}前", fmt_duration(now.saturating_sub(u.started_at)))
                     };
-                    ui.label(RichText::new(text).size(10.0).color(if u.active {
+                    ui.label(RichText::new(text).size(theme::font::TINY).color(if u.active {
                         theme::WARN
                     } else {
                         theme::FAINT
@@ -97,7 +97,7 @@ pub(crate) fn sensor_card(ui: &mut Ui, kind: SensorKind, snap: &Snapshot, now: u
                     ui.add_space(1.0);
                     ui.label(
                         RichText::new(fit_text(&u.exe, ui.available_width(), 10.0))
-                            .size(10.0)
+                            .size(theme::font::TINY)
                             .color(theme::FAINT),
                     );
                 }
@@ -120,7 +120,7 @@ pub(crate) fn accelerometer_card(ui: &mut Ui, snap: &Snapshot) {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(SensorKind::Accelerometer.label())
-                        .size(13.0)
+                        .size(theme::font::SECTION)
                         .color(theme::TEXT),
                 );
                 ui.add_space(6.0);
@@ -129,10 +129,10 @@ pub(crate) fn accelerometer_card(ui: &mut Ui, snap: &Snapshot) {
                     Some(_) => ("未检测到设备".to_string(), theme::FAINT),
                     None => ("未检测到设备".to_string(), theme::FAINT),
                 };
-                ui.label(RichText::new(txt).size(10.0).color(color));
+                ui.label(RichText::new(txt).size(theme::font::TINY).color(color));
                 ui.label(
                     RichText::new("用户态只显示设备是否可用，不按应用归因")
-                        .size(10.0)
+                        .size(theme::font::TINY)
                         .color(theme::FAINT),
                 );
             });
@@ -147,16 +147,16 @@ pub(crate) fn sensor_history_card(ui: &mut Ui, snap: &Snapshot, now: u64) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("历史记录").size(13.0).color(theme::TEXT));
+                ui.label(RichText::new("历史记录").size(theme::font::SECTION).color(theme::TEXT));
                 ui.label(
                     RichText::new("服务账本里最近 50 条会话（只记录起止状态变化）")
-                        .size(10.0)
+                        .size(theme::font::TINY)
                         .color(theme::FAINT),
                 );
             });
             if snap.sensor_history.is_empty() {
                 ui.add_space(4.0);
-                ui.label(RichText::new("暂无历史记录").size(11.0).color(theme::FAINT));
+                ui.label(RichText::new("暂无历史记录").size(theme::font::SMALL).color(theme::FAINT));
                 return;
             }
             ui.add_space(4.0);
@@ -164,7 +164,7 @@ pub(crate) fn sensor_history_card(ui: &mut Ui, snap: &Snapshot, now: u64) {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(u.kind.label())
-                            .size(10.5)
+                            .size(theme::font::LABEL)
                             .color(theme::ACCENT),
                     );
                     ui.label(
@@ -173,13 +173,13 @@ pub(crate) fn sensor_history_card(ui: &mut Ui, snap: &Snapshot, now: u64) {
                         } else {
                             &u.app_name
                         })
-                        .size(11.0)
+                        .size(theme::font::SMALL)
                         .color(theme::TEXT),
                     );
                     if let Some(pid) = u.pid {
                         ui.label(
                             RichText::new(format!("PID {pid}"))
-                                .size(10.0)
+                                .size(theme::font::TINY)
                                 .color(theme::FAINT),
                         );
                     }
@@ -198,7 +198,7 @@ pub(crate) fn sensor_history_card(ui: &mut Ui, snap: &Snapshot, now: u64) {
                     } else {
                         format!("{}前开始", fmt_duration(now.saturating_sub(u.started_at)))
                     };
-                    ui.label(RichText::new(when).size(10.0).color(theme::FAINT));
+                    ui.label(RichText::new(when).size(theme::font::TINY).color(theme::FAINT));
                 });
             }
         });
