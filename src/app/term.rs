@@ -6,6 +6,7 @@
 use super::widgets::{char_w, fit_text, lamp_color};
 use super::{ConnDirs, ConnTab, Dir, LAMP_OFF};
 use crate::model::Conn;
+use crate::i18n::tr;
 use crate::theme;
 use egui::{
     pos2, vec2, Align2, Button, Color32, CornerRadius, FontId, Frame, Margin, Rect, RichText,
@@ -165,19 +166,19 @@ pub(crate) fn term_dir_button(ui: &mut Ui, dir: Dir, on: bool, color: Color32, o
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp.on_hover_text(match (observed, dir) {
-        (None, _) => "UDP 速率未观测，— 不表示零流量",
-        (_, Dir::Up) => "切换显示上行",
-        (_, Dir::Down) => "切换显示下行",
+        (None, _) => tr("UDP 速率未观测，— 不表示零流量", "UDP rates not observed; — does not mean zero traffic"),
+        (_, Dir::Up) => tr("切换显示上行", "Toggle upstream rows"),
+        (_, Dir::Down) => tr("切换显示下行", "Toggle downstream rows"),
     })
     .clicked()
 }
 
 fn rate_label(dir: Dir, observed: Option<f32>) -> &'static str {
     match (dir, observed) {
-        (Dir::Up, None) => "↑ 上行 —",
-        (Dir::Down, None) => "↓ 下行 —",
-        (Dir::Up, Some(_)) => "↑ 上行",
-        (Dir::Down, Some(_)) => "↓ 下行",
+        (Dir::Up, None) => tr("↑ 上行 —", "↑ Up —"),
+        (Dir::Down, None) => tr("↓ 下行 —", "↓ Down —"),
+        (Dir::Up, Some(_)) => tr("↑ 上行", "↑ Up"),
+        (Dir::Down, Some(_)) => tr("↓ 下行", "↓ Down"),
     }
 }
 
@@ -199,7 +200,7 @@ pub(crate) fn tab_button(ui: &mut Ui, name: &str, n: usize, active: bool, w: f32
         .fill(fill)
         .min_size(vec2(w, 18.0)),
     )
-    .on_hover_text("点击切换 tcp / udp")
+    .on_hover_text(tr("点击切换 tcp / udp", "Click to switch TCP / UDP"))
     .clicked()
 }
 
@@ -248,14 +249,14 @@ pub(crate) fn split_peer(peer: &str) -> (String, String) {
 /// 状态列也放得下（最长的「关闭等待」四字）。
 pub(crate) fn state_label(state: &str) -> &str {
     match state {
-        "LISTEN" => "监听",
-        "SYN-SENT" | "SYN-RECV" => "连接中",
-        "ESTAB" => "已连接",
-        "FIN-WAIT-1" | "FIN-WAIT-2" | "CLOSE-WAIT" => "关闭等待",
-        "TIME-WAIT" => "等待",
-        "CLOSING" | "LAST-ACK" => "关闭中",
-        "CLOSED" | "DELETE-TCB" => "已关闭",
-        "UNCONN" => "未连接",
+        "LISTEN" => tr("监听", "LISTEN"),
+        "SYN-SENT" | "SYN-RECV" => tr("连接中", "SYN"),
+        "ESTAB" => tr("已连接", "ESTAB"),
+        "FIN-WAIT-1" | "FIN-WAIT-2" | "CLOSE-WAIT" => tr("关闭等待", "CLOSE-WAIT"),
+        "TIME-WAIT" => tr("等待", "TIME-WAIT"),
+        "CLOSING" | "LAST-ACK" => tr("关闭中", "CLOSING"),
+        "CLOSED" | "DELETE-TCB" => tr("已关闭", "CLOSED"),
+        "UNCONN" => tr("未连接", "UNCONN"),
         other => other,
     }
 }

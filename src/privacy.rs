@@ -4,6 +4,7 @@
 //! 先阻断，再让用户选择“否/拦截”或“是/允许”。本模块只负责状态机与规则，
 //! WFP 操作由 service 执行。
 
+use crate::i18n::tr;
 use crate::model::{AppNet, ConsentPrompt, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -140,7 +141,7 @@ impl PrivacyGuard {
                 actions.push(PrivacyAction::Log {
                     what: "privacy_timeout_deny".into(),
                     target: p.app_key.clone(),
-                    detail: format!("{} · 超时默认拦截", p.reason),
+                    detail: crate::tfmt!("{} · 超时默认拦截", "{} · blocked by default on timeout", p.reason),
                 });
             }
         }
@@ -193,9 +194,8 @@ impl PrivacyGuard {
                 bytes_up: app.total_up,
                 bytes_down: app.total_down,
                 duration_secs: dur,
-                reason: format!(
-                    "{}（{}）：后台外部长连接 {} 秒，{}",
-                    category, reason_text, dur, "当前无前台操作"
+                reason: crate::tfmt!("{}（{}）：后台外部长连接 {} 秒，{}", "{} ({}): background external connection for {} s, {}",
+                    category, reason_text, dur, tr("当前无前台操作", "no foreground activity")
                 ),
             };
             self.pending = Some(prompt.clone());
@@ -203,12 +203,12 @@ impl PrivacyGuard {
             actions.push(PrivacyAction::Block {
                 key: app.key.clone(),
                 pids: app.pids.clone(),
-                why: format!("隐私保护拦截：{}", prompt.reason),
+                why: crate::tfmt!("隐私保护拦截：{}", "Privacy guard blocked: {}", prompt.reason),
             });
             actions.push(PrivacyAction::Log {
                 what: "privacy_prompt".into(),
                 target: app.key.clone(),
-                detail: format!("{} · 远端 {}", prompt.reason, prompt.remote),
+                detail: crate::tfmt!("{} · 远端 {}", "{} · remote {}", prompt.reason, prompt.remote),
             });
             break;
         }
@@ -235,7 +235,7 @@ impl PrivacyGuard {
             actions.push(PrivacyAction::Log {
                 what: "privacy_allow".into(),
                 target: p.app_key.clone(),
-                detail: format!("用户允许：{}", p.reason),
+                detail: crate::tfmt!("用户允许：{}", "User allowed: {}", p.reason),
             });
         } else {
             self.deny.insert(p.app_key.clone());
@@ -244,12 +244,12 @@ impl PrivacyGuard {
             actions.push(PrivacyAction::Block {
                 key: p.app_key.clone(),
                 pids: p.pids.clone(),
-                why: format!("用户拒绝：{}", p.reason),
+                why: crate::tfmt!("用户拒绝：{}", "User denied: {}", p.reason),
             });
             actions.push(PrivacyAction::Log {
                 what: "privacy_deny".into(),
                 target: p.app_key.clone(),
-                detail: format!("用户拦截：{}", p.reason),
+                detail: crate::tfmt!("用户拦截：{}", "User blocked: {}", p.reason),
             });
         }
         let _ = now;
@@ -297,10 +297,32 @@ pub fn classify_local_only(app: &AppNet) -> Option<(&'static str, &'static str)>
     ];
     for (needle, cat, reason) in HINTS {
         if hay.contains(needle) {
-            return Some((cat, reason));
+            // const 表里只能放中文原文；显示时再按语言翻。
+            return Some((tr(cat, local_only_en(cat)), tr(reason, local_only_en(reason))));
         }
     }
     None
+}
+
+/// `classify_local_only` 的英文对照（键是 HINTS 表里的中文原文）。
+fn local_only_en(zh: &'static str) -> &'static str {
+    match zh {
+        "输入法" => "IME",
+        "输入法通常不需要在后台长期联网上传" => "IMEs usually do not need long-lived background uploads",
+        "计算器" => "Calculator",
+        "计算器属于本地工具，当前没有用户可见的联网功能" => "Calculator is a local tool with no user-visible networking",
+        "记事本" => "Notepad",
+        "记事本属于本地工具，当前没有用户可见的联网功能" => "Notepad is a local tool with no user-visible networking",
+        "画图" => "Paint",
+        "画图属于本地工具，当前没有用户可见的联网功能" => "Paint is a local tool with no user-visible networking",
+        "截图工具" => "Snipping Tool",
+        "截图工具属于本地工具，当前没有用户可见的联网功能" => "Snipping Tool is a local tool with no user-visible networking",
+        "清理工具" => "Cleaner",
+        "本地清理工具不需要后台长连接上传" => "Local cleaners do not need background uploads",
+        "优化工具" => "Optimizer",
+        "本地优化工具不需要后台长连接上传" => "Local optimizers do not need background uploads",
+        other => other,
+    }
 }
 
 fn is_loopback_peer(peer: &str) -> bool {

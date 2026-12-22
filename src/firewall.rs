@@ -20,6 +20,7 @@
 //! - WFP 只拦新连接，已建立的连接用 `SetTcpEntry` 单独断（仅 IPv4）；
 //! - WFP 不提供按过滤器的计数器。
 
+use crate::i18n::tr;
 use crate::model::{Conn, RuleState};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -66,11 +67,11 @@ fn nt_ok(status: NTSTATUS) -> bool {
 }
 
 fn nt_err(what: &str, status: NTSTATUS) -> String {
-    format!("{what}失败（WFP 0x{:08X}）", status.0 as u32)
+    crate::tfmt!("{what}失败（WFP 0x{:08X}）", "{what} failed (WFP 0x{:08X})", status.0 as u32)
 }
 
 fn win32_err(what: &str, code: u32) -> String {
-    format!("{what}失败（Win32 {code}）")
+    crate::tfmt!("{what}失败（Win32 {code}）", "{what} failed (Win32 {code})")
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -175,15 +176,15 @@ impl Guard {
         // 未提权时只读；已存在服务时不接管，也不在后续快照中尝试接管。
         let claim = if crate::platform::windows::is_privileged() {
             std::fs::create_dir_all(data_dir())
-                .map_err(|e| format!("创建规则目录失败：{e}"))
-                .and_then(|()| claim_pid_file().map_err(|e| format!("写 service.pid 失败：{e}")))
+                .map_err(|e| crate::tfmt!("创建规则目录失败：{e}", "Failed to create rules directory: {e}"))
+                .and_then(|()| claim_pid_file().map_err(|e| crate::tfmt!("写 service.pid 失败：{e}", "Failed to write service.pid: {e}")))
                 .and_then(|claimed| {
                     claimed
                         .then_some(())
-                        .ok_or_else(|| "已有一个服务实例在运行，本次不接管防火墙".to_string())
+                        .ok_or_else(|| tr("已有一个服务实例在运行，本次不接管防火墙", "Another service instance is running; not taking over the firewall").to_string())
                 })
         } else {
-            Err("未以管理员运行，已保存的拦截规则不会在本会话生效".to_string())
+            Err(tr("未以管理员运行，已保存的拦截规则不会在本会话生效", "Not running as administrator; saved block rules will not take effect in this session").to_string())
         };
         g.load_intent(&rules_file());
         g.owns_pid_file = claim.is_ok();
@@ -258,7 +259,7 @@ impl Guard {
             return Err(self
                 .engine_error
                 .clone()
-                .unwrap_or_else(|| "本会话未接管防火墙".to_string()));
+                .unwrap_or_else(|| tr("本会话未接管防火墙", "This session does not own the firewall").to_string()));
         }
         Ok(())
     }
@@ -267,7 +268,7 @@ impl Guard {
     pub fn block(&mut self, key: &str, _pids: &[i32]) -> Result<(), String> {
         self.check_editable()?;
         if !exe_from_key(key).map(absolute_exe).unwrap_or(false) {
-            return Err("拿不到该应用的可执行文件全路径，无法按程序拦截".to_string());
+            return Err(tr("拿不到该应用的可执行文件全路径，无法按程序拦截", "Cannot get the full executable path; per-program blocking unavailable").to_string());
         }
 
         self.change_intent(&rules_file(), key, true)?;
@@ -285,7 +286,7 @@ impl Guard {
                 self.rule_errors
                     .get(key)
                     .cloned()
-                    .unwrap_or_else(|| "过滤器未挂上".to_string())
+                    .unwrap_or_else(|| tr("过滤器未挂上", "Filters were not installed").to_string())
             })
         } else {
             self.add_app(key)
@@ -345,7 +346,7 @@ impl Guard {
             )
         };
         if !nt_ok(status) {
-            return Err(nt_err("打开 WFP 引擎", status));
+            return Err(nt_err(tr("打开 WFP 引擎", "Open WFP engine"), status));
         }
 
         let mut provider_name = wide("Skynet Firewall");
@@ -363,7 +364,7 @@ impl Guard {
         let status = unsafe { wfpk::FwpmProviderAdd0(engine, &provider, None) };
         if !nt_ok(status) && status != STATUS_FWP_ALREADY_EXISTS {
             let _ = unsafe { wfpk::FwpmEngineClose0(engine) };
-            return Err(nt_err("注册 WFP provider", status));
+            return Err(nt_err(tr("注册 WFP provider", "Register WFP provider"), status));
         }
 
         let mut sub_name = wide("Skynet Firewall");
@@ -382,7 +383,7 @@ impl Guard {
         let status = unsafe { wfpk::FwpmSubLayerAdd0(engine, &sublayer, None) };
         if !nt_ok(status) && status != STATUS_FWP_ALREADY_EXISTS {
             let _ = unsafe { wfpk::FwpmEngineClose0(engine) };
-            return Err(nt_err("注册 WFP sublayer", status));
+            return Err(nt_err(tr("注册 WFP sublayer", "Register WFP sublayer"), status));
         }
 
         self.engine = Some(engine);
@@ -394,7 +395,7 @@ impl Guard {
         if let Some(engine) = self.engine {
             let status = unsafe { wfpk::FwpmEngineClose0(engine) };
             if !nt_ok(status) {
-                return Err(nt_err("关闭 WFP 引擎", status));
+                return Err(nt_err(tr("关闭 WFP 引擎", "Close WFP engine"), status));
             }
         }
         self.engine = None;
@@ -411,7 +412,7 @@ impl Guard {
             }
             if let Err(e) = self.add_app(&key) {
                 if self.startup_note.is_none() {
-                    self.startup_note = Some(format!("恢复拦截规则失败：{e}"));
+                    self.startup_note = Some(crate::tfmt!("恢复拦截规则失败：{e}", "Failed to restore block rules: {e}"));
                 }
             }
         }
@@ -437,24 +438,24 @@ impl Guard {
             return Ok(());
         }
         let Some(engine) = self.engine else {
-            return Err("WFP 引擎未启动".to_string());
+            return Err(tr("WFP 引擎未启动", "WFP engine is not running").to_string());
         };
         let exe = exe_from_key(key)
             .filter(|e| absolute_exe(e))
-            .ok_or_else(|| "拿不到可执行文件全路径".to_string())?;
+            .ok_or_else(|| tr("拿不到可执行文件全路径", "Cannot get full executable path").to_string())?;
         let exe = long_path(exe);
 
         let mut path = wide(&exe);
         let mut blob: *mut wfp::FWP_BYTE_BLOB = std::ptr::null_mut();
         let code = unsafe { wfp::FwpmGetAppIdFromFileName0(PCWSTR(path.as_mut_ptr()), &mut blob) };
         if code != 0 || blob.is_null() {
-            return Err(win32_err("生成 app-id", code));
+            return Err(win32_err(tr("生成 app-id", "Build app-id"), code));
         }
 
         let begin = unsafe { wfpk::FwpmTransactionBegin0(engine, 0) };
         if !nt_ok(begin) {
             free_blob(blob);
-            return Err(nt_err("开始 WFP 事务", begin));
+            return Err(nt_err(tr("开始 WFP 事务", "Begin WFP transaction"), begin));
         }
 
         let mut ids = Vec::new();
@@ -473,7 +474,7 @@ impl Guard {
         free_blob(blob);
         if !nt_ok(commit) {
             let _ = unsafe { wfpk::FwpmTransactionAbort0(engine) };
-            return Err(nt_err("提交 WFP 事务", commit));
+            return Err(nt_err(tr("提交 WFP 事务", "Commit WFP transaction"), commit));
         }
 
         self.applied.insert(key.to_string(), ids);
@@ -483,22 +484,22 @@ impl Guard {
     fn remove_app(&mut self, key: &str) -> Result<(), String> {
         let engine = self.engine;
         self.remove_app_with(key, |ids| {
-            let engine = engine.ok_or_else(|| "WFP 引擎未启动".to_string())?;
+            let engine = engine.ok_or_else(|| tr("WFP 引擎未启动", "WFP engine is not running").to_string())?;
             let begin = unsafe { wfpk::FwpmTransactionBegin0(engine, 0) };
             if !nt_ok(begin) {
-                return Err(nt_err("开始 WFP 删除事务", begin));
+                return Err(nt_err(tr("开始 WFP 删除事务", "Begin WFP delete transaction"), begin));
             }
             for &id in ids {
                 let status = unsafe { wfpk::FwpmFilterDeleteById0(engine, id) };
                 if !nt_ok(status) && status != STATUS_FWP_FILTER_NOT_FOUND {
                     let _ = unsafe { wfpk::FwpmTransactionAbort0(engine) };
-                    return Err(nt_err("删除 WFP 过滤器", status));
+                    return Err(nt_err(tr("删除 WFP 过滤器", "Delete WFP filter"), status));
                 }
             }
             let commit = unsafe { wfpk::FwpmTransactionCommit0(engine) };
             if !nt_ok(commit) {
                 let _ = unsafe { wfpk::FwpmTransactionAbort0(engine) };
-                return Err(nt_err("提交 WFP 删除事务", commit));
+                return Err(nt_err(tr("提交 WFP 删除事务", "Commit WFP delete transaction"), commit));
             }
             Ok(())
         })
@@ -527,7 +528,7 @@ impl Guard {
         desired: bool,
     ) -> Result<(), String> {
         if let Some(e) = &self.load_error {
-            return Err(format!("{e}；为保留现有文件，修复后请重启服务"));
+            return Err(crate::tfmt!("{e}；为保留现有文件，修复后请重启服务", "{e}; existing file kept, restart the service after fixing"));
         }
         if self.rules.contains(key) == desired {
             return Ok(());
@@ -555,7 +556,7 @@ fn save_rules_at(path: &std::path::Path, rules: &BTreeSet<String>) -> Result<(),
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let doc = serde_json::json!({"version": 1, "rules": rules, "security_level": "low"});
     let bytes =
-        serde_json::to_vec_pretty(&doc).map_err(|e| format!("编码 rules.json 失败：{e}"))?;
+        serde_json::to_vec_pretty(&doc).map_err(|e| crate::tfmt!("编码 rules.json 失败：{e}", "Failed to encode rules.json: {e}"))?;
     // 同目录、独占创建，不复用或截断其它写入者/上次崩溃留下的临时文件。
     let (temp, mut file) = loop {
         let temp = path.with_file_name(format!(
@@ -570,13 +571,13 @@ fn save_rules_at(path: &std::path::Path, rules: &BTreeSet<String>) -> Result<(),
         {
             Ok(file) => break (temp, file),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("创建 rules.json 临时文件失败：{e}")),
+            Err(e) => return Err(crate::tfmt!("创建 rules.json 临时文件失败：{e}", "Failed to create rules.json temp file: {e}")),
         }
     };
     let write_result = file.write_all(&bytes).and_then(|()| file.sync_all());
     drop(file);
     let result = write_result
-        .map_err(|e| format!("写入 rules.json 临时文件失败：{e}"))
+        .map_err(|e| crate::tfmt!("写入 rules.json 临时文件失败：{e}", "Failed to write rules.json temp file: {e}"))
         .and_then(|()| {
             let wide = |p: &std::path::Path| -> Vec<u16> {
                 p.as_os_str()
@@ -594,7 +595,7 @@ fn save_rules_at(path: &std::path::Path, rules: &BTreeSet<String>) -> Result<(),
                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
                 )
             }
-            .map_err(|e| format!("原子替换 rules.json 失败：{e}"))
+            .map_err(|e| crate::tfmt!("原子替换 rules.json 失败：{e}", "Failed to atomically replace rules.json: {e}"))
         });
     if result.is_err() {
         let _ = std::fs::remove_file(temp);
@@ -679,7 +680,7 @@ fn add_filter(
     let mut id = 0u64;
     let status = unsafe { wfpk::FwpmFilterAdd0(engine, &filter, None, Some(&mut id)) };
     if !nt_ok(status) {
-        return Err(nt_err("添加 WFP 过滤器", status));
+        return Err(nt_err(tr("添加 WFP 过滤器", "Add WFP filter"), status));
     }
     Ok(id)
 }
@@ -697,11 +698,11 @@ fn read_rules_at(path: &std::path::Path) -> Result<BTreeSet<String>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
-        Err(e) => return Err(format!("读取 rules.json 失败：{e}")),
+        Err(e) => return Err(crate::tfmt!("读取 rules.json 失败：{e}", "Failed to read rules.json: {e}")),
     };
     serde_json::from_str::<RulesDoc>(&text)
         .map(|doc| doc.rules)
-        .map_err(|e| format!("解析 rules.json 失败：{e}"))
+        .map_err(|e| crate::tfmt!("解析 rules.json 失败：{e}", "Failed to parse rules.json: {e}"))
 }
 
 fn claim_pid_file() -> Result<bool, String> {
@@ -754,10 +755,10 @@ pub fn release_all() -> Result<(), String> {
 /// 不写 rules.json，不影响用户设置。
 pub fn selftest(exe: &str) -> Result<(), String> {
     if !crate::platform::windows::is_privileged() {
-        return Err("需要管理员权限".to_string());
+        return Err(tr("需要管理员权限", "Administrator privileges required").to_string());
     }
     if !absolute_exe(exe) {
-        return Err(format!("不是绝对路径：{exe}"));
+        return Err(crate::tfmt!("不是绝对路径：{exe}", "Not an absolute path: {exe}"));
     }
     let mut g = Guard::observer();
     g.open_engine()?;

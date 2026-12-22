@@ -200,6 +200,7 @@ pub fn collect(snap: &Snapshot) -> (Vec<SensorUsage>, Vec<SensorDevice>) {
 
 #[cfg(windows)]
 mod win {
+    use crate::i18n::tr;
     use super::{decode_path_key, filetime_to_unix, is_active};
     use crate::model::{SensorDevice, SensorKind, SensorUsage, Snapshot};
     use windows::core::{PCWSTR, PWSTR};
@@ -533,15 +534,15 @@ mod win {
                 kind: SensorKind::Accelerometer,
                 present: accel,
                 name: if accel {
-                    "加速度传感器".into()
+                    tr("加速度传感器", "Accelerometer").into()
                 } else {
-                    "未检测到加速度传感器".into()
+                    tr("未检测到加速度传感器", "No accelerometer detected").into()
                 },
             },
             SensorDevice {
                 kind: SensorKind::Location,
                 present: true,
-                name: "Windows 位置服务（可能是 Wi-Fi/IP 定位）".into(),
+                name: tr("Windows 位置服务（可能是 Wi-Fi/IP 定位）", "Windows Location Service (may be Wi-Fi/IP based)").into(),
             },
         ]
     }

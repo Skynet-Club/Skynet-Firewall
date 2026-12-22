@@ -31,7 +31,7 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 860.0])
         .with_min_inner_size([1024.0, 640.0])
-        .with_title(fwcore::APP_TITLE)
+        .with_title(fwcore::app_title())
         // 自己画标题栏：只有这样才能把外链图标放进标题那一行。
         // 代价是拖动、最小化/最大化/关闭都得自己实现（见 app::title_bar）。
         .with_decorations(false);
@@ -47,7 +47,7 @@ fn main() -> eframe::Result {
     };
 
     let result = eframe::run_native(
-        fwcore::APP_TITLE,
+        fwcore::app_title(),
         options,
         Box::new(move |cc| {
             let mut app = Sentinel::new(cc);
@@ -150,7 +150,7 @@ fn show_error_box(text: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 
     let text_w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let title_w: Vec<u16> = fwcore::APP_TITLE
+    let title_w: Vec<u16> = fwcore::app_title()
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();

@@ -9,6 +9,7 @@
 //! 统一叫“服务端口”是为了避免把“正在监听”说成“已经中招”。
 
 /// 端口类别。顺序就是详情卡里展示的顺序。
+use crate::i18n::tr;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RiskCategory {
     Remote,
@@ -20,10 +21,10 @@ pub enum RiskCategory {
 impl RiskCategory {
     pub fn label(self) -> &'static str {
         match self {
-            RiskCategory::Remote => "远程管理",
-            RiskCategory::FileShare => "文件共享",
-            RiskCategory::Database => "数据库/缓存",
-            RiskCategory::Backdoor => "后门默认端口",
+            RiskCategory::Remote => tr("远程管理", "Remote admin"),
+            RiskCategory::FileShare => tr("文件共享", "File sharing"),
+            RiskCategory::Database => tr("数据库/缓存", "Database/cache"),
+            RiskCategory::Backdoor => tr("后门默认端口", "Backdoor default port"),
         }
     }
 }
@@ -141,7 +142,38 @@ pub fn risk(port: u16) -> Option<&'static RiskPort> {
 
 /// 兼容旧调用：只要中文服务名。
 pub fn high_risk_label(port: u16) -> Option<&'static str> {
-    risk(port).map(|r| r.service)
+    risk(port).map(|r| tr(r.service, service_en(r.service)))
+}
+
+/// RISK_PORTS 是 const 表，里面只能写中文原文；显示时再按语言映射成英文。
+fn service_en(zh: &'static str) -> &'static str {
+    match zh {
+        "FTP（明文）" => "FTP (plaintext)",
+        "Telnet（明文）" => "Telnet (plaintext)",
+        "SOCKS 代理" => "SOCKS proxy",
+        "HTTP 代理" => "HTTP proxy",
+        "RDP 远程桌面" => "RDP remote desktop",
+        "VNC 远程桌面" => "VNC remote desktop",
+        "Docker API（未加密）" => "Docker API (unencrypted)",
+        "Docker API（TLS）" => "Docker API (TLS)",
+        "WinRM（HTTP）" => "WinRM (HTTP)",
+        "WinRM（HTTPS）" => "WinRM (HTTPS)",
+        "NetBIOS 名称" => "NetBIOS name",
+        "NetBIOS 数据报" => "NetBIOS datagram",
+        "NetBIOS 会话" => "NetBIOS session",
+        "SMB 文件共享" => "SMB file sharing",
+        "rexec（明文）" => "rexec (plaintext)",
+        "rlogin（明文）" => "rlogin (plaintext)",
+        "Elasticsearch 集群" => "Elasticsearch cluster",
+        "老式后门" => "Legacy backdoor",
+        "Valvo line / 老式后门" => "Valvo line / legacy backdoor",
+        "多种 C2/工具默认" => "Used by many C2/tools",
+        "MyDoom 相关后门" => "MyDoom-related backdoor",
+        "Metasploit 默认 listener" => "Metasploit default listener",
+        "ADB / 部分 Android RAT" => "ADB / some Android RATs",
+        "GodMsg / 老式后门" => "GodMsg / legacy backdoor",
+        other => other,
+    }
 }
 
 /// 把一组端口按类别整理成可读文本：`远程管理：3389·RDP、5900·VNC`

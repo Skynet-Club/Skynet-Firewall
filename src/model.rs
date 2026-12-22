@@ -1,5 +1,6 @@
 //! 采集端与界面之间流动的数据。Windows 版只保留 NDJSON 协议需要的字段。
 
+use crate::i18n::tr;
 use serde::{Deserialize, Serialize};
 
 /// 安全级别。协议保留，这一版固定 `Low`。
@@ -18,19 +19,19 @@ pub enum SecurityLevel {
 impl SecurityLevel {
     pub fn label(self) -> &'static str {
         match self {
-            SecurityLevel::Low => "低",
-            SecurityLevel::Medium => "中",
-            SecurityLevel::High => "高",
+            SecurityLevel::Low => tr("低", "Low"),
+            SecurityLevel::Medium => tr("中", "Medium"),
+            SecurityLevel::High => tr("高", "High"),
         }
     }
 
     /// 底栏切换时显示在左侧的一句说明（要短，底栏只有一行）。
     pub fn desc(self) -> &'static str {
         match self {
-            SecurityLevel::Low => "低 · 只观测，不自动挡任何东西",
-            SecurityLevel::Medium => "中 · 挡掉 RDP / VNC / Telnet / SMB 等 11 个端口的入站新连接",
+            SecurityLevel::Low => tr("低 · 只观测，不自动挡任何东西", "Low · observe only, nothing blocked automatically"),
+            SecurityLevel::Medium => tr("中 · 挡掉 RDP / VNC / Telnet / SMB 等 11 个端口的入站新连接", "Medium · blocks inbound new connections on 11 ports incl. RDP / VNC / Telnet / SMB"),
             SecurityLevel::High => {
-                "高 · 再加 3306 / 5432 / 6379 / 11211 / 9200 等 10 个库与管理端口（仅外部）"
+                tr("高 · 再加 3306 / 5432 / 6379 / 11211 / 9200 等 10 个库与管理端口（仅外部）", "High · plus 10 database/admin ports like 3306 / 5432 / 6379 / 11211 / 9200 (external only)")
             }
         }
     }
@@ -74,9 +75,9 @@ pub enum AppKind {
 impl AppKind {
     pub fn label(self) -> &'static str {
         match self {
-            AppKind::App => "应用",
-            AppKind::Service => "服务",
-            AppKind::System => "系统",
+            AppKind::App => tr("应用", "App"),
+            AppKind::Service => tr("服务", "Service"),
+            AppKind::System => tr("系统", "System"),
         }
     }
 }
@@ -160,10 +161,10 @@ pub enum SensorKind {
 impl SensorKind {
     pub fn label(self) -> &'static str {
         match self {
-            SensorKind::Camera => "摄像头",
-            SensorKind::Microphone => "麦克风",
-            SensorKind::Location => "位置服务",
-            SensorKind::Accelerometer => "加速度传感器",
+            SensorKind::Camera => tr("摄像头", "Camera"),
+            SensorKind::Microphone => tr("麦克风", "Microphone"),
+            SensorKind::Location => tr("位置服务", "Location"),
+            SensorKind::Accelerometer => tr("加速度传感器", "Accelerometer"),
         }
     }
 }

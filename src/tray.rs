@@ -45,6 +45,7 @@ impl Tray {
 // ============================================================================
 
 mod windows {
+    use crate::i18n::tr;
     use super::{Tray, TrayCmd};
     use std::sync::mpsc::channel;
     use std::sync::Mutex;
@@ -85,15 +86,15 @@ mod windows {
         let icon = load_icon()?;
 
         let menu = Menu::new();
-        let show = MenuItem::new("显示窗口", true, None);
-        let quit = MenuItem::new("退出", true, None);
+        let show = MenuItem::new(tr("显示窗口", "Show window"), true, None);
+        let quit = MenuItem::new(tr("退出", "Exit"), true, None);
         menu.append(&show).ok()?;
         menu.append(&PredefinedMenuItem::separator()).ok()?;
         menu.append(&quit).ok()?;
 
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("天网哨兵")
+            .with_tooltip(tr("天网哨兵", "Skynet Firewall"))
             .with_icon(icon)
             .build();
 
@@ -140,7 +141,7 @@ mod windows {
                 })
             }
             Err(e) => {
-                eprintln!("托盘起不来（{e}），关窗口将直接退出");
+                eprintln!("{}", crate::tfmt!("托盘起不来（{e}），关窗口将直接退出", "Tray failed to start ({e}); closing the window will exit"));
                 None
             }
         }
@@ -185,7 +186,7 @@ mod windows {
             FindWindowW, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
         };
 
-        let title = wide(crate::APP_TITLE);
+        let title = wide(crate::app_title());
         if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) } {
             unsafe {
                 // 已经正常显示时只提到前台；不要对最大化窗口做 SW_RESTORE。

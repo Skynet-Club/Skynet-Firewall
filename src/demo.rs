@@ -4,6 +4,7 @@
 //!
 //! 只在 `FWMON_DEMO=1` 时启用，正常发布路径完全不碰。
 
+use crate::i18n::tr;
 use crate::model::{AppKind, AppNet, Conn, ConsentPrompt, PrivacyRule, SensorKind, SensorUsage, Snapshot};
 
 /// 一个应用行。字段对应 Demo 里 apps 数组的一条。
@@ -146,9 +147,9 @@ pub fn demo_snapshot() -> Snapshot {
     let apps_data = [
         D { kind: AppKind::App, name: "chrome.exe", vendor: "Google", user: "Skynet.Club", exe: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", pid: 10032, ports: &[443], up_bps: kb(12.4), down_bps: kb(86.2), blocked: false },
         D { kind: AppKind::App, name: "notepad.exe", vendor: "Microsoft", user: "Skynet.Club", exe: "C:\\Windows\\System32\\notepad.exe", pid: 1234, ports: &[443], up_bps: kb(3.1), down_bps: kb(0.08), blocked: true },
-        D { kind: AppKind::App, name: "Weixin.exe", vendor: "腾讯", user: "Skynet.Club", exe: "D:\\Programs\\Weixin\\Weixin.exe", pid: 12676, ports: &[14013, 14014, 14015, 14016, 14017], up_bps: kb(1.2), down_bps: kb(2.4), blocked: false },
+        D { kind: AppKind::App, name: "Weixin.exe", vendor: tr("腾讯", "Tencent"), user: "Skynet.Club", exe: "D:\\Programs\\Weixin\\Weixin.exe", pid: 12676, ports: &[14013, 14014, 14015, 14016, 14017], up_bps: kb(1.2), down_bps: kb(2.4), blocked: false },
         D { kind: AppKind::App, name: "cmd.exe", vendor: "Microsoft", user: "Skynet.Club", exe: "C:\\Windows\\System32\\cmd.exe", pid: 11352, ports: &[8787], up_bps: 2.0, down_bps: 2.0, blocked: false },
-        D { kind: AppKind::App, name: "Feishu.exe", vendor: "字节跳动", user: "Skynet.Club", exe: "D:\\Programs\\Feishu\\app\\Feishu.exe", pid: 3544, ports: &[50225], up_bps: kb(10.8), down_bps: kb(10.8), blocked: false },
+        D { kind: AppKind::App, name: "Feishu.exe", vendor: tr("字节跳动", "ByteDance"), user: "Skynet.Club", exe: "D:\\Programs\\Feishu\\app\\Feishu.exe", pid: 3544, ports: &[50225], up_bps: kb(10.8), down_bps: kb(10.8), blocked: false },
         D { kind: AppKind::App, name: "explorer.exe", vendor: "Microsoft", user: "Skynet.Club", exe: "C:\\Windows\\explorer.exe", pid: 7712, ports: &[], up_bps: 0.0, down_bps: 0.0, blocked: false },
         D { kind: AppKind::App, name: "Taskmgr.exe", vendor: "Microsoft", user: "Skynet.Club", exe: "C:\\Windows\\System32\\Taskmgr.exe", pid: 9048, ports: &[], up_bps: 0.0, down_bps: 0.0, blocked: false },
         D { kind: AppKind::App, name: "control.exe", vendor: "Microsoft", user: "Skynet.Club", exe: "C:\\Windows\\System32\\control.exe", pid: 6204, ports: &[], up_bps: 0.0, down_bps: 0.0, blocked: false },
@@ -167,7 +168,7 @@ pub fn demo_snapshot() -> Snapshot {
             kind: SensorKind::Microphone,
             app_name: "Weixin.exe".into(),
             exe: "D:\\Programs\\Weixin\\Weixin.exe".into(),
-            publisher: "腾讯".into(),
+            publisher: tr("腾讯", "Tencent").into(),
             user: "SKYNET-CLUB\\Skynet.Club".into(),
             pid: Some(12676),
             active: true,
@@ -180,7 +181,7 @@ pub fn demo_snapshot() -> Snapshot {
             kind: SensorKind::Camera,
             app_name: "Weixin.exe".into(),
             exe: "D:\\Programs\\Weixin\\Weixin.exe".into(),
-            publisher: "腾讯".into(),
+            publisher: tr("腾讯", "Tencent").into(),
             user: "SKYNET-CLUB\\Skynet.Club".into(),
             pid: Some(12676),
             active: true,
@@ -193,7 +194,7 @@ pub fn demo_snapshot() -> Snapshot {
             kind: SensorKind::Microphone,
             app_name: "Feishu.exe".into(),
             exe: "D:\\Programs\\Feishu\\app\\Feishu.exe".into(),
-            publisher: "字节跳动".into(),
+            publisher: tr("字节跳动", "ByteDance").into(),
             user: "SKYNET-CLUB\\Skynet.Club".into(),
             pid: Some(8840),
             active: true,
@@ -229,7 +230,7 @@ pub fn demo_snapshot() -> Snapshot {
         bytes_up: 126_000,
         bytes_down: 8_000,
         duration_secs: 18 * 60,
-        reason: "该应用通常不需要在后台长期联网上传".into(),
+        reason: tr("该应用通常不需要在后台长期联网上传", "This app usually does not need long-lived background uploads").into(),
     });
 
     let privacy_rules = vec![

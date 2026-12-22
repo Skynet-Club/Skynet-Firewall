@@ -10,6 +10,7 @@
 //! 权限边界：服务注册为 `LocalSystem`，安装/卸载/启停需要管理员；
 //! 管道 ACL 允许本机 `Authenticated Users` 读写，服务进程本身仍以 SYSTEM 做所有动作。
 
+use crate::i18n::tr;
 use crate::ledger::{FlowBucket, Ledger, Record};
 use crate::model::{now_unix, Cmd, Snapshot};
 use crate::platform::windows::WindowsBackend;
@@ -52,7 +53,10 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 pub const SERVICE_NAME: &str = "skynet-firewall";
-pub const DISPLAY_NAME: &str = "天网哨兵 Skynet Firewall";
+/// 服务显示名（安装时写入 SCM；跟随安装时的界面语言）。
+pub fn display_name() -> &'static str {
+    tr("天网哨兵 Skynet Firewall", "Skynet Firewall")
+}
 pub const PIPE_NAME: &str = r"\\.\pipe\skynet-firewall";
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -107,7 +111,7 @@ pub fn run_dispatcher() -> Result<(), String> {
         },
     ];
     unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) }
-        .map_err(|e| format!("StartServiceCtrlDispatcher 失败：{e}"))
+        .map_err(|e| crate::tfmt!("StartServiceCtrlDispatcher 失败：{e}", "StartServiceCtrlDispatcher failed: {e}"))
 }
 
 unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
@@ -187,7 +191,7 @@ fn run_server() {
         let pipe = match create_pipe() {
             Ok(h) => h,
             Err(e) => {
-                eprintln!("创建命名管道失败：{e}");
+                eprintln!("{}", crate::tfmt!("创建命名管道失败：{e}", "CreateNamedPipe failed: {e}"));
                 std::thread::sleep(Duration::from_millis(500));
                 continue;
             }
@@ -201,9 +205,9 @@ fn run_server() {
             break;
         }
         if connected {
-            eprintln!("客户端已连接");
+            eprintln!("{}", crate::tfmt!("客户端已连接", "Client connected"));
             serve_client(pipe, &mut backend);
-            eprintln!("客户端已断开");
+            eprintln!("{}", crate::tfmt!("客户端已断开", "Client disconnected"));
             let _ = unsafe { DisconnectNamedPipe(pipe) };
         }
         let _ = unsafe { CloseHandle(pipe) };
@@ -226,7 +230,7 @@ fn create_pipe() -> Result<HANDLE, String> {
             None,
         )
     }
-    .map_err(|e| format!("解析管道 ACL 失败：{e}"))?;
+    .map_err(|e| crate::tfmt!("解析管道 ACL 失败：{e}", "Failed to parse pipe ACL: {e}"))?;
 
     let sa = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -249,7 +253,7 @@ fn create_pipe() -> Result<HANDLE, String> {
     let _ = unsafe { LocalFree(Some(HLOCAL(sd.0))) };
     if result.is_invalid() {
         let code = unsafe { GetLastError() };
-        Err(format!("CreateNamedPipe 失败（Win32 {}）", code.0))
+        Err(crate::tfmt!("CreateNamedPipe 失败（Win32 {}）", "CreateNamedPipe failed (Win32 {})", code.0))
     } else {
         Ok(result)
     }
@@ -314,7 +318,7 @@ fn serve_client(pipe: HANDLE, backend: &mut WindowsBackend) {
                         handle_cmd(cmd, backend, &last, &mut notice, &mut ledger, &mut privacy);
                         cmd_handled = true;
                     }
-                    Err(e) => eprintln!("看不懂的命令：{e}"),
+                    Err(e) => eprintln!("{}", crate::tfmt!("看不懂的命令：{e}", "Unrecognized command: {e}")),
                 }
             }
         }
@@ -413,7 +417,7 @@ fn apply_privacy_actions(
                 let detail = match result {
                     Ok(()) => why,
                     Err(e) => {
-                        failure = Some(format!("隐私保护阻断失败：{e}"));
+                        failure = Some(crate::tfmt!("隐私保护阻断失败：{e}", "Privacy block failed: {e}"));
                         format!("{why}；{e}")
                     }
                 };
@@ -437,7 +441,7 @@ fn apply_privacy_actions(
                     }
                 }
                 if let Err(e) = result {
-                    failure = Some(format!("隐私保护解除阻断失败：{e}"));
+                    failure = Some(crate::tfmt!("隐私保护解除阻断失败：{e}", "Privacy unblock failed: {e}"));
                 }
             }
             PrivacyAction::Log {
@@ -478,16 +482,16 @@ fn handle_cmd(
                 Ok(()) => (
                     "block",
                     key.clone(),
-                    format!("{} 个进程，{} 条连接", pids.len(), conns.len()),
+                    crate::tfmt!("{} 个进程，{} 条连接", "{} processes, {} connections", pids.len(), conns.len()),
                     true,
-                    format!("已阻断（{} 个进程）", pids.len()),
+                    crate::tfmt!("已阻断（{} 个进程）", "Blocked ({} processes)", pids.len()),
                 ),
                 Err(e) => (
                     "block",
                     key.clone(),
                     e.to_string(),
                     false,
-                    format!("阻断失败：{e}"),
+                    crate::tfmt!("阻断失败：{e}", "Block failed: {e}"),
                 ),
             }
         }
@@ -499,13 +503,13 @@ fn handle_cmd(
                 .map(|a| a.pids.clone())
                 .unwrap_or_default();
             let (msg, ok) = match kill_pids(&pids, &exe) {
-                Ok((0, 0)) => ("没有可关闭的进程（可能已退出）".to_string(), false),
+                Ok((0, 0)) => (tr("没有可关闭的进程（可能已退出）", "No process to close (it may have exited)").to_string(), false),
                 Ok((n, skipped)) if skipped > 0 => (
-                    format!("已强制结束 {n} 个进程（{skipped} 个 pid 已易主，跳过）"),
+                    crate::tfmt!("已强制结束 {n} 个进程（{skipped} 个 pid 已易主，跳过）", "Force-closed {n} processes ({skipped} pids reused, skipped)"),
                     true,
                 ),
-                Ok((n, _)) => (format!("已强制结束 {n} 个进程"), true),
-                Err(e) => (format!("关闭进程失败：{e}"), false),
+                Ok((n, _)) => (crate::tfmt!("已强制结束 {n} 个进程", "Force-closed {n} processes"), true),
+                Err(e) => (crate::tfmt!("关闭进程失败：{e}", "Failed to close process: {e}"), false),
             };
             ("kill", key.clone(), exe, ok, msg)
         }
@@ -515,14 +519,14 @@ fn handle_cmd(
                 key.clone(),
                 String::new(),
                 true,
-                "已解除阻断".to_string(),
+                tr("已解除阻断", "Unblocked").to_string(),
             ),
             Err(e) => (
                 "unblock",
                 key.clone(),
                 e.to_string(),
                 false,
-                format!("解除失败：{e}"),
+                crate::tfmt!("解除失败：{e}", "Unblock failed: {e}"),
             ),
         },
         Cmd::SetLevel { level } => (
@@ -530,7 +534,7 @@ fn handle_cmd(
             format!("{level:?}").to_lowercase(),
             String::new(),
             false,
-            "Windows 版暂不支持入站端口防护".to_string(),
+            tr("Windows 版暂不支持入站端口防护", "Inbound port protection is not supported on Windows yet").to_string(),
         ),
         Cmd::ConsentDecision { id, allow } => {
             let actions = privacy.decide(id, allow, now_unix());
@@ -547,9 +551,9 @@ fn handle_cmd(
                 if let Some(e) = failure {
                     e
                 } else if allow {
-                    "已允许该应用上传（已记住选择）".to_string()
+                    tr("已允许该应用上传（已记住选择）", "Upload allowed for this app (choice remembered)").to_string()
                 } else {
-                    "已拦截该应用上传（已记住选择）".to_string()
+                    tr("已拦截该应用上传（已记住选择）", "Upload blocked for this app (choice remembered)").to_string()
                 },
             )
         }
@@ -565,7 +569,7 @@ fn handle_cmd(
                 app,
                 detail.to_string(),
                 true,
-                "已更新上传授权规则".to_string(),
+                tr("已更新上传授权规则", "Upload permission rule updated").to_string(),
             )
         }
         // 服务模式下 GUI 关闭不应该解除防护；规则留给服务继续执行。
@@ -574,7 +578,7 @@ fn handle_cmd(
             String::new(),
             String::new(),
             true,
-            "服务继续运行，过滤规则保持生效".to_string(),
+            tr("服务继续运行，过滤规则保持生效", "Service keeps running; filters stay active").to_string(),
         ),
         Cmd::Quit => return,
     };
@@ -653,7 +657,7 @@ pub fn install() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let bin = format!("\"{}\" run", exe.display());
     let name = wide(SERVICE_NAME);
-    let display = wide(DISPLAY_NAME);
+    let display = wide(display_name());
     let bin_w = wide(&bin);
 
     let service = unsafe {
@@ -677,11 +681,11 @@ pub fn install() -> Result<(), String> {
         Ok(h) => h,
         Err(e) => {
             let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(scm) };
-            return Err(format!("创建服务失败（可能已安装）：{e}"));
+            return Err(crate::tfmt!("创建服务失败（可能已安装）：{e}", "Failed to create service (maybe already installed): {e}"));
         }
     };
 
-    let mut desc = wide("联网进程观测与按应用 WFP 阻断");
+    let mut desc = wide(tr("联网进程观测与按应用 WFP 阻断", "Network process observation and per-app WFP blocking"));
     let desc = SERVICE_DESCRIPTIONW {
         lpDescription: PWSTR(desc.as_mut_ptr()),
     };
@@ -736,11 +740,11 @@ pub fn uninstall() -> Result<(), String> {
     let service = unsafe { OpenServiceW(scm, PCWSTR(name.as_ptr()), SERVICE_ALL_ACCESS) };
     let result = match service {
         Ok(h) => {
-            let r = unsafe { DeleteService(h) }.map_err(|e| format!("删除服务失败：{e}"));
+            let r = unsafe { DeleteService(h) }.map_err(|e| crate::tfmt!("删除服务失败：{e}", "Failed to delete service: {e}"));
             let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(h) };
             r
         }
-        Err(e) => Err(format!("打开服务失败：{e}")),
+        Err(e) => Err(crate::tfmt!("打开服务失败：{e}", "Failed to open service: {e}")),
     };
     if result.is_ok() {
         // DeleteService 是标记删除；SCM 真正移除前 CreateService 会报「marked for deletion」。
@@ -771,11 +775,11 @@ pub fn start() -> Result<(), String> {
     };
     let result = match service {
         Ok(h) => {
-            let r = unsafe { StartServiceW(h, None) }.map_err(|e| format!("启动服务失败：{e}"));
+            let r = unsafe { StartServiceW(h, None) }.map_err(|e| crate::tfmt!("启动服务失败：{e}", "Failed to start service: {e}"));
             let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(h) };
             r
         }
-        Err(e) => Err(format!("打开服务失败：{e}")),
+        Err(e) => Err(crate::tfmt!("打开服务失败：{e}", "Failed to open service: {e}")),
     };
     let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(scm) };
     result
@@ -795,7 +799,7 @@ pub fn stop() -> Result<(), String> {
         Ok(h) => h,
         Err(e) => {
             let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(scm) };
-            return Err(format!("打开服务失败：{e}"));
+            return Err(crate::tfmt!("打开服务失败：{e}", "Failed to open service: {e}"));
         }
     };
 
@@ -813,7 +817,7 @@ pub fn stop() -> Result<(), String> {
         let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(service) };
         let _ = unsafe { windows::Win32::System::Services::CloseServiceHandle(scm) };
         // 已经停着就不算失败
-        return Err(format!("停止服务失败：{e}"));
+        return Err(crate::tfmt!("停止服务失败：{e}", "Failed to stop service: {e}"));
     }
 
     for _ in 0..100 {
@@ -856,27 +860,27 @@ fn query_status(
         )
     };
     unsafe { QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, Some(buf), &mut needed) }
-        .map_err(|e| format!("查询服务状态失败：{e}"))?;
+        .map_err(|e| crate::tfmt!("查询服务状态失败：{e}", "Failed to query service status: {e}"))?;
     Ok(status)
 }
 
 fn state_label(state: SERVICE_STATUS_CURRENT_STATE) -> String {
     if state == SERVICE_RUNNING {
-        "运行中".into()
+        tr("运行中", "Running").into()
     } else if state == SERVICE_STOPPED {
-        "已停止".into()
+        tr("已停止", "Stopped").into()
     } else if state == SERVICE_START_PENDING {
-        "正在启动".into()
+        tr("正在启动", "Starting").into()
     } else if state == SERVICE_STOP_PENDING {
-        "正在停止".into()
+        tr("正在停止", "Stopping").into()
     } else {
-        format!("状态 {}", state.0)
+        crate::tfmt!("状态 {}", "State {}", state.0)
     }
 }
 
 fn open_scm(access: u32) -> Result<windows::Win32::System::Services::SC_HANDLE, String> {
     unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), access) }
-        .map_err(|e| format!("打开服务管理器失败：{e}"))
+        .map_err(|e| crate::tfmt!("打开服务管理器失败：{e}", "Failed to open service manager: {e}"))
 }
 
 /// 前台调试：直接跑管道服务，不经过 SCM。需要管理员。
@@ -938,31 +942,31 @@ pub fn cli_main() -> i32 {
     let result = match sub {
         Some("run") => {
             install_panic_logger();
-            run_dispatcher().map(|()| "服务已退出".to_string())
+            run_dispatcher().map(|()| tr("服务已退出", "Service exited").to_string())
         }
-        Some("install") => install().map(|()| "服务已安装并启动".to_string()),
+        Some("install") => install().map(|()| tr("服务已安装并启动", "Service installed and started").to_string()),
         Some("upgrade") => (|| {
             let _ = stop();
             let _ = uninstall();
             install()?;
-            Ok("服务已升级并启动".to_string())
+            Ok(tr("服务已升级并启动", "Service upgraded and started").to_string())
         })(),
-        Some("uninstall") => uninstall().map(|()| "服务已卸载（rules 与账本保留）".to_string()),
-        Some("start") => start().map(|()| "服务已启动".to_string()),
-        Some("stop") => stop().map(|()| "服务已停止".to_string()),
+        Some("uninstall") => uninstall().map(|()| tr("服务已卸载（rules 与账本保留）", "Service uninstalled (rules and ledger kept)").to_string()),
+        Some("start") => start().map(|()| tr("服务已启动", "Service started").to_string()),
+        Some("stop") => stop().map(|()| tr("服务已停止", "Service stopped").to_string()),
         Some("query") => match query() {
-            Ok(Some(state)) => Ok(format!("服务状态：{state}")),
-            Ok(None) => Ok("服务未安装".to_string()),
+            Ok(Some(state)) => Ok(crate::tfmt!("服务状态：{state}", "Service state: {state}")),
+            Ok(None) => Ok(tr("服务未安装", "Service not installed").to_string()),
             Err(e) => Err(e),
         },
         Some("console") => {
             install_panic_logger();
-            println!("前台运行管道服务，Ctrl+C 结束");
-            run_console().map(|()| "服务已退出".to_string())
+            println!("{}", crate::tfmt!("前台运行管道服务，Ctrl+C 结束", "Running pipe service in foreground; press Ctrl+C to stop"));
+            run_console().map(|()| tr("服务已退出", "Service exited").to_string())
         }
         Some("--once") => once(),
         Some("--release") => crate::firewall::release_all().map(|()| {
-            "WFP 动态会话在进程退出时已自动摘除过滤器；用户意图仍保留在 rules.json".to_string()
+            tr("WFP 动态会话在进程退出时已自动摘除过滤器；用户意图仍保留在 rules.json", "The WFP dynamic session removed all filters on exit; user intent stays in rules.json").to_string()
         }),
         Some("--wfp-selftest") => {
             let exe = args
@@ -975,7 +979,7 @@ pub fn cli_main() -> i32 {
                 })
                 .unwrap_or_default();
             crate::firewall::selftest(&exe)
-                .map(|()| format!("WFP 自检通过：{exe} 的四条过滤器已建立并立即撤销"))
+                .map(|()| crate::tfmt!("WFP 自检通过：{exe} 的四条过滤器已建立并立即撤销", "WFP self-test passed: 4 filters for {exe} created and removed"))
         }
         _ => {
             eprintln!(

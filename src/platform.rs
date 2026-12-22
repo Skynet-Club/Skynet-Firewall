@@ -27,6 +27,7 @@ pub mod windows {
     //! - 阻断委托给 `crate::firewall::Guard`（WFP `ALE_APP_ID` 过滤器）。
 
     use super::Backend;
+    use crate::i18n::tr;
     use crate::firewall::Guard;
     use crate::model::{AppKind, AppNet, Conn, SecurityLevel, Snapshot};
     use std::collections::{HashMap, HashSet};
@@ -705,7 +706,7 @@ pub mod windows {
         exe.rsplit('\\')
             .next()
             .filter(|s| !s.is_empty())
-            .unwrap_or("未知应用")
+            .unwrap_or(tr("未知应用", "Unknown app"))
             .to_string()
     }
 
@@ -803,9 +804,17 @@ pub mod windows {
             ("cmd.exe", "Microsoft"),
         ];
         if let Some((_, vendor)) = KNOWN.iter().find(|(k, _)| *k == base) {
-            return (*vendor).to_string();
+            // 表里是 const，不能调 tr()；到这里再做一次语言映射（只有中文厂商名需要翻）。
+            let en = match *vendor {
+                "腾讯" => "Tencent",
+                "字节跳动" => "ByteDance",
+                "阿里巴巴" => "Alibaba",
+                "网易" => "NetEase",
+                other => other,
+            };
+            return tr(vendor, en).to_string();
         }
-        company_name(exe).unwrap_or_else(|| "未知".into())
+        company_name(exe).unwrap_or_else(|| tr("未知", "Unknown").into())
     }
 
     /// 当前进程是不是 LocalSystem。服务以 SYSTEM 跑，`TokenElevation` 不一定可靠。
@@ -1250,13 +1259,13 @@ pub mod windows {
                         .rsplit('\\')
                         .next()
                         .filter(|s| !s.is_empty())
-                        .unwrap_or("未知应用")
+                        .unwrap_or(tr("未知应用", "Unknown app"))
                         .to_string();
                     apps.push(AppNet {
                         key: key.clone(),
                         name,
                         exe,
-                        vendor: "应用未运行".to_string(),
+                        vendor: tr("应用未运行", "Not running").to_string(),
                         uid: 0,
                         user: String::new(),
                         ..Default::default()
@@ -1324,7 +1333,7 @@ pub mod windows {
         }
 
         fn set_security_level(&mut self, _level: SecurityLevel) -> Result<(), String> {
-            Err("Windows 第一版不做入站端口防护（需要 WFP 才能正确排除回环）".into())
+            Err(tr("Windows 第一版不做入站端口防护（需要 WFP 才能正确排除回环）", "Windows v1 does not filter inbound ports (WFP is needed to exclude loopback correctly)").into())
         }
 
         fn security_level(&self) -> SecurityLevel {

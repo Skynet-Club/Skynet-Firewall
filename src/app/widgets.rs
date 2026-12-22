@@ -619,11 +619,11 @@ pub(crate) fn toggle_switch(ui: &mut Ui, on: &mut bool) -> bool {
 
 pub(crate) fn fmt_duration(secs: u64) -> String {
     if secs < 60 {
-        format!("{secs} 秒")
+        crate::tfmt!("{secs} 秒", "{secs} s")
     } else if secs < 3600 {
-        format!("{} 分 {} 秒", secs / 60, secs % 60)
+        crate::tfmt!("{} 分 {} 秒", "{} min {} s", secs / 60, secs % 60)
     } else {
-        format!("{} 小时 {} 分", secs / 3600, (secs % 3600) / 60)
+        crate::tfmt!("{} 小时 {} 分", "{} h {} min", secs / 3600, (secs % 3600) / 60)
     }
 }
 

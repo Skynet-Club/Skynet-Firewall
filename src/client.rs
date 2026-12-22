@@ -43,7 +43,7 @@ pub fn connect(wake: impl Fn() + Send + 'static) -> Result<Link, String> {
             None,
         )
     }
-    .map_err(|e| format!("连不上服务（{}）：{e}", PIPE_NAME))?;
+    .map_err(|e| crate::tfmt!("连不上服务（{}）：{e}", "Cannot reach service ({}): {e}", PIPE_NAME))?;
 
     let mut write_raw = HANDLE::default();
     unsafe {
@@ -60,7 +60,7 @@ pub fn connect(wake: impl Fn() + Send + 'static) -> Result<Link, String> {
     .map_err(|e| {
         // 原句柄归读端所有；这里失败就都关掉。
         let _ = unsafe { windows::Win32::Foundation::CloseHandle(handle) };
-        format!("复制管道句柄失败：{e}")
+        crate::tfmt!("复制管道句柄失败：{e}", "Failed to duplicate pipe handle: {e}")
     })?;
 
     // 读端拿走原句柄，写端拿复制出来的句柄。
@@ -100,7 +100,7 @@ fn read_snapshots(
 
 pub fn send(writer: &mut File, cmd: &Cmd) -> Result<(), String> {
     let line = serde_json::to_string(cmd).map_err(|e| e.to_string())?;
-    writeln!(writer, "{line}").map_err(|e| format!("给服务发命令失败：{e}"))?;
+    writeln!(writer, "{line}").map_err(|e| crate::tfmt!("给服务发命令失败：{e}", "Failed to send command to service: {e}"))?;
     writer.flush().map_err(|e| e.to_string())
 }
 
