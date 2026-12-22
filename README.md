@@ -112,8 +112,8 @@ Windows 实现直接用 Win32：
 cargo test
 cargo build --release
 
-# 量服务/GUI 的 CPU 与内存（非管理员即可，WFP 不会生效）
-.\scripts\bench.ps1 -Seconds 8
+# 只观察已运行的服务，不启停服务、不改 WFP 规则
+.\scripts\bench.ps1 -Scenario no-client -Seconds 30 -AsJson
 ```
 
 性能数据与优化建议见 `PERFORMANCE.md`。
