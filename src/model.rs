@@ -81,6 +81,18 @@ impl AppKind {
     }
 }
 
+/// 本服务动态 WFP 会话中的规则状态；不代表其它防火墙或既有连接的状态。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleState {
+    /// 拦截意图已保存到 rules.json（与 Snapshot.rule_count 同口径）。
+    pub desired: bool,
+    /// 本会话已提交四条 ALE 过滤器。释放或解除成功后为 false。
+    pub effective: bool,
+    /// 此规则最近的生效/解除错误（成功后清除）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// 一个应用（按可执行文件 + 用户归并，多进程算同一个应用）。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AppNet {
@@ -107,7 +119,11 @@ pub struct AppNet {
     /// 事件源，恒为 0；界面保留这一列，后续接入时不用改协议。
     #[serde(default)]
     pub connects_per_sec: u64,
+    /// 新服务中与 rule_state.effective 一致；旧服务可能仍只上报保存的意图。
     pub blocked: bool,
+    /// 旧服务不填时为 None；新版采集后端为应用行显式填入状态。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_state: Option<RuleState>,
     /// 谁拉起的这个应用（通常是 agent 或终端）。空 = 祖先链上没有有意义的东西，
     /// 界面就不显示这一行，不编一个假来源。
     #[serde(default)]
@@ -120,6 +136,11 @@ pub struct AppNet {
 }
 
 impl AppNet {
+    pub(crate) fn set_rule_state(&mut self, state: RuleState) {
+        self.blocked = state.effective;
+        self.rule_state = Some(state);
+    }
+
     pub fn bps(&self) -> f64 {
         self.up_bps + self.down_bps
     }
@@ -345,6 +366,22 @@ pub fn human_bytes(b: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rule_state_roundtrips_and_legacy_rows_still_decode() {
+        let mut row = serde_json::to_value(AppNet::default()).unwrap();
+        assert!(row.get("rule_state").is_none());
+        assert!(
+            !serde_json::from_value::<AppNet>(row.clone())
+                .unwrap()
+                .blocked
+        );
+        row["rule_state"] = serde_json::json!({
+            "desired": true, "effective": false, "error": "WFP unavailable"
+        });
+        let decoded = serde_json::from_value::<AppNet>(row.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), row);
+    }
 
     #[test]
     fn rate_switches_unit_at_1000() {

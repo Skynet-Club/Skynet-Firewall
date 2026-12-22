@@ -143,6 +143,14 @@ pub mod windows {
         pub fn take_note(&mut self) -> Option<String> {
             self.guard.take_note()
         }
+
+        pub(crate) fn sync_app_rule_state(&self, app: &mut AppNet) {
+            app.set_rule_state(self.guard.rule_state(&app.key));
+        }
+
+        pub(crate) fn rule_count(&self) -> usize {
+            self.guard.rule_count()
+        }
     }
 
     /// 给关闭进程用：核对 pid 现在跑的还是不是我们要关的那个 exe（pid 会复用）。
@@ -1200,15 +1208,10 @@ pub mod windows {
                 app.pids.dedup();
             }
 
-            // 用户点过拦截的应用：在跑就标 blocked；没在跑补一行占位，
-            // 否则规则在磁盘上、界面上却看不到，也就没地方解除。
+            // 已保存的规则或解除失败的过滤器都占一行，即使没有活跃连接。
+            self.guard.enforce();
             for key in self.guard.rule_keys() {
-                // 不管应用当前在不在跑，都补一次过滤器：引擎重开 / 会话被关
-                // 之后，没在跑的应用也要在它出现前就把规则挂好。
-                self.guard.enforce(&key);
-                if let Some(a) = apps.iter_mut().find(|a| a.key == key) {
-                    a.blocked = true;
-                } else {
+                if !apps.iter().any(|a| a.key == key) {
                     let exe = crate::firewall::exe_from_key(&key)
                         .unwrap_or_default()
                         .to_string();
@@ -1225,10 +1228,13 @@ pub mod windows {
                         vendor: "应用未运行".to_string(),
                         uid: 0,
                         user: String::new(),
-                        blocked: true,
                         ..Default::default()
                     });
                 }
+            }
+
+            for app in &mut apps {
+                self.sync_app_rule_state(app);
             }
 
             // 长期运行别让累计表和厂商缓存无限长。超过阈值才清，
@@ -1255,7 +1261,7 @@ pub mod windows {
                 ts: crate::model::now_unix(),
                 privileged: self.is_privileged(),
                 apps,
-                error: None,
+                error: self.guard.load_error(),
                 notice: None,
                 security_level: SecurityLevel::Low,
                 rule_count: self.guard.rule_count(),
@@ -1392,27 +1398,9 @@ pub fn trim_working_set() {
     }
 }
 
-/// 主显示器工作区的右下角（逻辑点，已按系统 DPI 换算）。
-/// 工作区已经排除了任务栏，火柴盒贴上去不会被任务栏盖住。
-pub fn work_area_bottom_right() -> Option<(f32, f32)> {
-    use ::windows::Win32::Foundation::RECT;
-    use ::windows::Win32::UI::HiDpi::GetDpiForSystem;
-    use ::windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWORKAREA};
-
-    let mut rect = RECT::default();
-    unsafe {
-        SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some(&mut rect as *mut RECT as *mut core::ffi::c_void),
-            Default::default(),
-        )
-        .ok()?;
-    }
-    let dpi = unsafe { GetDpiForSystem() } as f32;
-    let scale = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
-    Some((rect.right as f32 / scale, rect.bottom as f32 / scale))
-}
+// Same-HWND monitor geometry is isolated from the service backend.
+#[path = "app/placement.rs"]
+pub(crate) mod placement;
 
 pub fn backend() -> impl Backend {
     windows::WindowsBackend::new()

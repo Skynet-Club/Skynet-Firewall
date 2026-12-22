@@ -20,12 +20,15 @@
 //! - WFP 只拦新连接，已建立的连接用 `SetTcpEntry` 单独断（仅 IPv4）；
 //! - WFP 不提供按过滤器的计数器。
 
-use crate::model::Conn;
+use crate::model::{Conn, RuleState};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Wdk::NetworkManagement::WindowsFilteringPlatform as wfpk;
-use windows::Win32::Foundation::{HANDLE, NTSTATUS, STATUS_FWP_ALREADY_EXISTS};
+use windows::Win32::Foundation::{
+    HANDLE, NTSTATUS, STATUS_FWP_ALREADY_EXISTS, STATUS_FWP_FILTER_NOT_FOUND,
+};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform as wfp;
 use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
@@ -119,6 +122,11 @@ pub struct Guard {
     engine: Option<HANDLE>,
     /// 当前会话里每个应用挂着的过滤器 id。
     applied: BTreeMap<String, Vec<u64>>,
+    rule_errors: BTreeMap<String, String>,
+    engine_error: Option<String>,
+    load_error: Option<String>,
+    owns_pid_file: bool,
+    last_restore: Option<Instant>,
     /// 启动阶段的问题（没提权、规则恢复失败），由服务塞进第一帧 notice。
     startup_note: Option<String>,
 }
@@ -130,62 +138,45 @@ impl Guard {
             rules: BTreeSet::new(),
             engine: None,
             applied: BTreeMap::new(),
+            rule_errors: BTreeMap::new(),
+            engine_error: None,
+            load_error: None,
+            owns_pid_file: false,
+            last_restore: None,
             startup_note: None,
         }
     }
 
     pub fn new() -> Self {
-        // 没提权就不要碰 ProgramData：否则会把证据目录建在用户可改的位置。
-        if !crate::platform::windows::is_privileged() {
-            return Self {
-                rules: read_rules(),
-                engine: None,
-                applied: BTreeMap::new(),
-                startup_note: Some("未以管理员运行，已保存的拦截规则不会生效".to_string()),
-            };
-        }
-
-        let _ = std::fs::create_dir_all(data_dir());
-        let note = match claim_pid_file() {
-            Ok(true) => None,
-            Ok(false) => {
-                // 另一个 helper 正在用它的 dynamic 会话；别接管。
-                return Self {
-                    rules: read_rules(),
-                    engine: None,
-                    applied: BTreeMap::new(),
-                    startup_note: Some("已有一个服务实例在运行，本次不接管防火墙".to_string()),
-                };
-            }
-            Err(e) => Some(format!("写 service.pid 失败：{e}")),
+        let mut g = Self::observer();
+        // 未提权时只读；已存在服务时不接管，也不在后续快照中尝试接管。
+        let claim = if crate::platform::windows::is_privileged() {
+            std::fs::create_dir_all(data_dir())
+                .map_err(|e| format!("创建规则目录失败：{e}"))
+                .and_then(|()| claim_pid_file().map_err(|e| format!("写 service.pid 失败：{e}")))
+                .and_then(|claimed| {
+                    claimed
+                        .then_some(())
+                        .ok_or_else(|| "已有一个服务实例在运行，本次不接管防火墙".to_string())
+                })
+        } else {
+            Err("未以管理员运行，已保存的拦截规则不会在本会话生效".to_string())
         };
-
-        let rules = read_rules();
-        let mut g = Self {
-            rules,
-            engine: None,
-            applied: BTreeMap::new(),
-            startup_note: note,
-        };
-
-        match g.open_engine() {
-            Ok(()) => {
-                if !g.rules.is_empty() {
-                    let keys: Vec<String> = g.rules.clone().into_iter().collect();
-                    for key in keys {
-                        if let Err(e) = g.add_app(&key) {
-                            // 一个应用卸了/路径失效不该让其余规则也起不来。
-                            if g.startup_note.is_none() {
-                                g.startup_note = Some(format!("恢复拦截规则失败：{e}"));
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                g.startup_note = Some(format!("WFP 初始化失败：{e}"));
-            }
+        g.load_intent(&rules_file());
+        g.owns_pid_file = claim.is_ok();
+        g.last_restore = Some(Instant::now());
+        match claim.and_then(|()| g.open_engine()) {
+            Ok(()) => g.apply_all(),
+            Err(e) => g.engine_error = Some(e),
         }
+        let notes: Vec<_> = g
+            .load_error
+            .iter()
+            .chain(g.engine_error.iter())
+            .chain(g.startup_note.iter())
+            .cloned()
+            .collect();
+        g.startup_note = (!notes.is_empty()).then(|| notes.join("；"));
         g
     }
 
@@ -194,7 +185,13 @@ impl Guard {
     }
 
     pub fn rule_keys(&self) -> Vec<String> {
-        self.rules.iter().cloned().collect()
+        self.rules
+            .iter()
+            .chain(self.applied.keys())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .cloned()
+            .collect()
     }
 
     pub fn rule_count(&self) -> usize {
@@ -202,64 +199,105 @@ impl Guard {
     }
 
     pub fn is_blocked(&self, key: &str) -> bool {
-        self.rules.contains(key)
+        self.applied
+            .get(key)
+            .is_some_and(|ids| ids.len() == layers().len())
+    }
+
+    pub fn rule_state(&self, key: &str) -> RuleState {
+        let desired = self.rules.contains(key);
+        RuleState {
+            desired,
+            effective: self.is_blocked(key),
+            error: self.rule_errors.get(key).cloned().or_else(|| {
+                if desired && self.engine.is_none() {
+                    self.engine_error.clone()
+                } else {
+                    None
+                }
+            }),
+        }
+    }
+
+    pub fn load_error(&self) -> Option<String> {
+        self.load_error.clone()
+    }
+
+    fn load_intent(&mut self, path: &std::path::Path) {
+        match read_rules_at(path) {
+            Ok(rules) => self.rules = rules,
+            Err(e) => self.load_error = Some(e),
+        }
+    }
+
+    fn check_editable(&self) -> Result<(), String> {
+        if !self.owns_pid_file {
+            return Err(self
+                .engine_error
+                .clone()
+                .unwrap_or_else(|| "本会话未接管防火墙".to_string()));
+        }
+        Ok(())
     }
 
     /// 添加意图并立刻落到 WFP。失败时意图仍保留（下次启动继续尝试）。
     pub fn block(&mut self, key: &str, _pids: &[i32]) -> Result<(), String> {
-        if !crate::platform::windows::is_privileged() {
-            return Err("需要管理员权限才能改 WFP".to_string());
-        }
+        self.check_editable()?;
         if !exe_from_key(key).map(absolute_exe).unwrap_or(false) {
             return Err("拿不到该应用的可执行文件全路径，无法按程序拦截".to_string());
         }
 
-        self.rules.insert(key.to_string());
-        self.save_rules();
+        self.change_intent(&rules_file(), key, true)?;
+        self.last_restore = Some(Instant::now());
 
         if self.engine.is_none() {
             // 引擎还没起来（启动时失败/被 release）：重开并恢复全部意图。
-            self.open_engine()?;
+            if let Err(e) = self.open_engine() {
+                self.engine_error = Some(e.clone());
+                return Err(e);
+            }
+            self.engine_error = None;
             self.apply_all();
-            self.applied
-                .contains_key(key)
-                .then_some(())
-                .ok_or_else(|| "过滤器没有挂上（应用路径可能不可用）".to_string())
+            self.applied.contains_key(key).then_some(()).ok_or_else(|| {
+                self.rule_errors
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_else(|| "过滤器未挂上".to_string())
+            })
         } else {
             self.add_app(key)
         }
     }
 
     pub fn unblock(&mut self, key: &str) -> Result<(), String> {
-        if !crate::platform::windows::is_privileged() {
-            return Err("需要管理员权限才能改 WFP".to_string());
-        }
-        self.rules.remove(key);
-        self.save_rules();
-        self.remove_app(key);
-        Ok(())
+        self.check_editable()?;
+        self.change_intent(&rules_file(), key, false)?;
+        self.remove_app(key)
     }
 
     /// 关掉 dynamic 会话，内核自动摘掉本次加的所有过滤器；用户意图保留。
     pub fn release(&mut self) -> Result<(), String> {
-        self.close_engine();
-        Ok(())
+        self.close_engine()
     }
 
-    /// 进程重启、引擎被外部关闭时补挂。每帧调用成本很低（只查内存）。
-    pub fn enforce(&mut self, key: &str) {
-        if !self.rules.contains(key) {
+    /// 每帧检查；恢复失败时限频，不阻塞每个 500ms 快照。
+    pub fn enforce(&mut self) {
+        if !self.owns_pid_file
+            || self.rules.iter().all(|key| self.is_blocked(key))
+            || self
+                .last_restore
+                .is_some_and(|last| last.elapsed() < Duration::from_secs(5))
+        {
             return;
         }
+        self.last_restore = Some(Instant::now());
         if self.engine.is_none() {
-            if crate::platform::windows::is_privileged() && self.open_engine().is_ok() {
-                self.apply_all();
+            self.engine_error = self.open_engine().err();
+            if self.engine.is_none() {
+                return;
             }
-            return;
         }
-        if !self.applied.contains_key(key) {
-            let _ = self.add_app(key);
-        }
+        self.apply_all();
     }
 
     pub fn counters(&self) -> (u64, u64) {
@@ -267,7 +305,7 @@ impl Guard {
     }
 
     fn open_engine(&mut self) -> Result<(), String> {
-        self.close_engine();
+        self.close_engine()?;
 
         let session = wfp::FWPM_SESSION0 {
             flags: wfp::FWPM_SESSION_FLAG_DYNAMIC,
@@ -329,16 +367,25 @@ impl Guard {
         Ok(())
     }
 
-    fn close_engine(&mut self) {
-        if let Some(engine) = self.engine.take() {
-            let _ = unsafe { wfpk::FwpmEngineClose0(engine) };
+    fn close_engine(&mut self) -> Result<(), String> {
+        if let Some(engine) = self.engine {
+            let status = unsafe { wfpk::FwpmEngineClose0(engine) };
+            if !nt_ok(status) {
+                return Err(nt_err("关闭 WFP 引擎", status));
+            }
         }
+        self.engine = None;
         self.applied.clear();
+        self.rule_errors.clear();
+        Ok(())
     }
 
     fn apply_all(&mut self) {
         let keys: Vec<String> = self.rules.clone().into_iter().collect();
         for key in keys {
+            if self.is_blocked(&key) {
+                continue;
+            }
             if let Err(e) = self.add_app(&key) {
                 if self.startup_note.is_none() {
                     self.startup_note = Some(format!("恢复拦截规则失败：{e}"));
@@ -348,15 +395,30 @@ impl Guard {
     }
 
     fn add_app(&mut self, key: &str) -> Result<(), String> {
+        let result = self.install_filters(key);
+        self.record_rule_result(key, &result);
+        result
+    }
+
+    fn record_rule_result(&mut self, key: &str, result: &Result<(), String>) {
+        if let Err(e) = result {
+            self.rule_errors.insert(key.to_string(), e.clone());
+        } else {
+            self.rule_errors.remove(key);
+        }
+    }
+
+    fn install_filters(&mut self, key: &str) -> Result<(), String> {
+        // 重复阻断不先撤销已经生效的规则。
+        if self.is_blocked(key) {
+            return Ok(());
+        }
         let Some(engine) = self.engine else {
             return Err("WFP 引擎未启动".to_string());
         };
         let exe = exe_from_key(key)
             .filter(|e| absolute_exe(e))
             .ok_or_else(|| "拿不到可执行文件全路径".to_string())?;
-
-        // 同一个应用重复拦截：先把旧过滤器删掉，避免 id 泄漏。
-        self.remove_app(key);
 
         let mut path = wide(exe);
         let mut blob: *mut wfp::FWP_BYTE_BLOB = std::ptr::null_mut();
@@ -394,28 +456,126 @@ impl Guard {
         Ok(())
     }
 
-    fn remove_app(&mut self, key: &str) {
-        let Some(ids) = self.applied.remove(key) else {
-            return;
-        };
-        if let Some(engine) = self.engine {
-            for id in ids {
-                let _ = unsafe { wfpk::FwpmFilterDeleteById0(engine, id) };
+    fn remove_app(&mut self, key: &str) -> Result<(), String> {
+        let engine = self.engine;
+        self.remove_app_with(key, |ids| {
+            let engine = engine.ok_or_else(|| "WFP 引擎未启动".to_string())?;
+            let begin = unsafe { wfpk::FwpmTransactionBegin0(engine, 0) };
+            if !nt_ok(begin) {
+                return Err(nt_err("开始 WFP 删除事务", begin));
             }
-        }
+            for &id in ids {
+                let status = unsafe { wfpk::FwpmFilterDeleteById0(engine, id) };
+                if !nt_ok(status) && status != STATUS_FWP_FILTER_NOT_FOUND {
+                    let _ = unsafe { wfpk::FwpmTransactionAbort0(engine) };
+                    return Err(nt_err("删除 WFP 过滤器", status));
+                }
+            }
+            let commit = unsafe { wfpk::FwpmTransactionCommit0(engine) };
+            if !nt_ok(commit) {
+                let _ = unsafe { wfpk::FwpmTransactionAbort0(engine) };
+                return Err(nt_err("提交 WFP 删除事务", commit));
+            }
+            Ok(())
+        })
     }
 
-    fn save_rules(&self) {
-        let doc = serde_json::json!({
-            "version": 1,
-            "rules": self.rules.iter().collect::<Vec<_>>(),
-            "security_level": "low",
-        });
-        let _ = std::fs::write(
-            rules_file(),
-            serde_json::to_string_pretty(&doc).unwrap_or_default(),
-        );
+    fn remove_app_with(
+        &mut self,
+        key: &str,
+        delete: impl FnOnce(&[u64]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let result = match self.applied.get(key) {
+            Some(ids) => delete(ids),
+            None => Ok(()),
+        };
+        if result.is_ok() {
+            self.applied.remove(key);
+        }
+        self.record_rule_result(key, &result);
+        result
     }
+
+    fn change_intent(
+        &mut self,
+        path: &std::path::Path,
+        key: &str,
+        desired: bool,
+    ) -> Result<(), String> {
+        if let Some(e) = &self.load_error {
+            return Err(format!("{e}；为保留现有文件，修复后请重启服务"));
+        }
+        if self.rules.contains(key) == desired {
+            return Ok(());
+        }
+        let mut staged = self.rules.clone();
+        if desired {
+            staged.insert(key.to_string());
+        } else {
+            staged.remove(key);
+        }
+        save_rules_at(path, &staged)?;
+        self.rules = staged;
+        Ok(())
+    }
+}
+
+fn save_rules_at(path: &std::path::Path, rules: &BTreeSet<String>) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use windows::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let doc = serde_json::json!({"version": 1, "rules": rules, "security_level": "low"});
+    let bytes =
+        serde_json::to_vec_pretty(&doc).map_err(|e| format!("编码 rules.json 失败：{e}"))?;
+    // 同目录、独占创建，不复用或截断其它写入者/上次崩溃留下的临时文件。
+    let (temp, mut file) = loop {
+        let temp = path.with_file_name(format!(
+            ".rules-{}-{}.tmp",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        {
+            Ok(file) => break (temp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建 rules.json 临时文件失败：{e}")),
+        }
+    };
+    let write_result = file.write_all(&bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = write_result
+        .map_err(|e| format!("写入 rules.json 临时文件失败：{e}"))
+        .and_then(|()| {
+            let wide = |p: &std::path::Path| -> Vec<u16> {
+                p.as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect()
+            };
+            let from = wide(&temp);
+            let to = wide(path);
+            // 不允许跨卷复制降级；失败则保留旧文件。
+            unsafe {
+                MoveFileExW(
+                    PCWSTR(from.as_ptr()),
+                    PCWSTR(to.as_ptr()),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            }
+            .map_err(|e| format!("原子替换 rules.json 失败：{e}"))
+        });
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp);
+    }
+    result
 }
 
 impl Default for Guard {
@@ -427,8 +587,10 @@ impl Default for Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         // dynamic session：关句柄即摘掉本次加的所有过滤器。
-        self.close_engine();
-        release_pid_file();
+        let _ = self.close_engine();
+        if self.owns_pid_file {
+            release_pid_file();
+        }
     }
 }
 
@@ -503,18 +665,19 @@ fn free_blob(blob: *mut wfp::FWP_BYTE_BLOB) {
     unsafe { wfpk::FwpmFreeMemory0(&mut raw) };
 }
 
-fn read_rules() -> BTreeSet<String> {
-    let Ok(text) = std::fs::read_to_string(rules_file()) else {
-        return BTreeSet::new();
+fn read_rules_at(path: &std::path::Path) -> Result<BTreeSet<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct RulesDoc {
+        rules: BTreeSet<String>,
+    }
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(format!("读取 rules.json 失败：{e}")),
     };
-    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return BTreeSet::new();
-    };
-    doc.get("rules")
-        .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .collect()
+    serde_json::from_str::<RulesDoc>(&text)
+        .map(|doc| doc.rules)
+        .map_err(|e| format!("解析 rules.json 失败：{e}"))
 }
 
 fn claim_pid_file() -> Result<bool, String> {
@@ -576,8 +739,8 @@ pub fn selftest(exe: &str) -> Result<(), String> {
     g.open_engine()?;
     let key = format!("{exe}#0");
     let result = g.add_app(&key);
-    g.close_engine();
-    result
+    let close = g.close_engine();
+    result.and(close)
 }
 
 /// 断掉已经建立的 IPv4 TCP 连接。WFP 只管新连接，这一步不能省。
@@ -623,6 +786,100 @@ pub fn kill_established(conns: &[Conn]) {
 mod tests {
     use super::*;
 
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let path = std::env::temp_dir().join(format!(
+                    "skynet-firewall-test-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn failed_atomic_replace_preserves_the_previous_document() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let temp = TestDir::new();
+        let path = temp.0.join("rules.json");
+        let old = br#"{"version":1,"rules":["old"],"security_level":"low"}"#;
+        std::fs::write(&path, old).unwrap();
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .open(&path)
+            .unwrap();
+        assert!(save_rules_at(&path, &BTreeSet::from(["new".to_string()])).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        assert_eq!(std::fs::read_dir(&temp.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn disk_failure_does_not_change_in_memory_intent() {
+        let temp = TestDir::new();
+        let impossible = temp.0.join("missing-parent").join("rules.json");
+        let mut guard = Guard::observer();
+        let key = r"C:\App\app.exe#0";
+        assert!(guard.change_intent(&impossible, key, true).is_err());
+        assert!(!guard.rules.contains(key));
+        guard.rules.insert(key.to_string());
+        assert!(guard.change_intent(&impossible, key, false).is_err());
+        assert!(guard.rules.contains(key));
+    }
+
+    #[test]
+    fn delete_failure_retains_filter_ids_for_retry() {
+        let mut guard = Guard::observer();
+        let key = r"C:\App\app.exe#0";
+        guard.applied.insert(key.to_string(), vec![1, 2, 3, 4]);
+        assert!(guard
+            .remove_app_with(key, |_| Err("delete failed".into()))
+            .is_err());
+        assert!(guard.is_blocked(key));
+        assert_eq!(guard.rule_count(), 0);
+        assert_eq!(guard.rule_keys(), vec![key]);
+        assert_eq!(
+            guard.rule_state(key),
+            RuleState {
+                desired: false,
+                effective: true,
+                error: Some("delete failed".into()),
+            }
+        );
+        guard
+            .remove_app_with(key, |ids| {
+                assert_eq!(ids, &[1, 2, 3, 4]);
+                Ok(())
+            })
+            .unwrap();
+        assert!(!guard.is_blocked(key));
+    }
+
+    #[test]
+    fn saved_intent_does_not_imply_effective_blocking() {
+        let mut guard = Guard::observer();
+        let key = r"C:\App\app.exe#0";
+        guard.rules.insert(key.to_string());
+        assert!(!guard.is_blocked(key));
+    }
+
     #[test]
     fn key_parsing_keeps_windows_paths() {
         let key = r"C:\Program Files\App\app.exe#0";
@@ -635,6 +892,46 @@ mod tests {
         assert!(absolute_exe(r"D:/App/a.exe"));
         assert!(!absolute_exe("MsMpEng.exe"));
         assert!(!absolute_exe(r"App\a.exe"));
+    }
+
+    #[test]
+    fn version_one_document_roundtrips_and_rule_intent_reloads() {
+        let temp = TestDir::new();
+        let path = temp.0.join("rules.json");
+        assert!(read_rules_at(&path).unwrap().is_empty());
+        std::fs::write(
+            &path,
+            r#"{"version":1,"rules":["existing"],"security_level":"low"}"#,
+        )
+        .unwrap();
+        let mut guard = Guard::observer();
+        guard.load_intent(&path);
+        guard.change_intent(&path, "new", true).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            doc,
+            serde_json::json!({"version": 1, "rules": ["existing", "new"], "security_level": "low"})
+        );
+        guard.change_intent(&path, "existing", false).unwrap();
+        assert_eq!(
+            read_rules_at(&path).unwrap(),
+            BTreeSet::from(["new".into()])
+        );
+    }
+
+    #[test]
+    fn malformed_or_unreadable_rules_are_not_overwritten() {
+        let temp = TestDir::new();
+        let path = temp.0.join("rules.json");
+        let mut guard = Guard::observer();
+        let broken = br#"{"rules":[true]}"#;
+        std::fs::write(&path, broken).unwrap();
+        guard.load_intent(&path);
+        assert!(guard.load_error().unwrap().contains("解析"));
+        assert!(guard.change_intent(&path, "new", true).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), broken);
+        assert!(read_rules_at(&temp.0).unwrap_err().contains("读取"));
     }
 
     #[test]

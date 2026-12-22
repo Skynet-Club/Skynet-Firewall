@@ -326,7 +326,7 @@ fn serve_client(pipe: HANDLE, backend: &mut WindowsBackend) {
             let now = snap.ts;
             let fg = crate::platform::foreground_pid();
             let actions = privacy.tick(now, &snap, fg);
-            apply_privacy_actions(actions, backend, &mut ledger, Some(&mut snap));
+            snap.notice = apply_privacy_actions(actions, backend, &mut ledger, Some(&mut snap));
             snap.consent = privacy.pending().cloned();
             snap.privacy_rules = privacy.rules();
 
@@ -345,7 +345,10 @@ fn serve_client(pipe: HANDLE, backend: &mut WindowsBackend) {
             }
 
             if let Some(n) = notice.take() {
-                snap.notice = Some(n);
+                snap.notice = Some(match snap.notice.take() {
+                    Some(privacy_error) => format!("{n}；{privacy_error}"),
+                    None => n,
+                });
             }
             line.clear();
             if serde_json::to_writer(&mut line, &snap).is_err() {
@@ -375,34 +378,48 @@ fn apply_privacy_actions(
     backend: &mut WindowsBackend,
     ledger: &mut Option<Ledger>,
     mut snap: Option<&mut Snapshot>,
-) {
+) -> Option<String> {
     use crate::privacy::PrivacyAction;
+    let mut failure = None;
     for a in actions {
         match a {
             PrivacyAction::Block { key, pids, why } => {
-                let _ = backend.block(&key, &pids, &[]);
+                let result = backend.block(&key, &pids, &[]);
                 if let Some(s) = snap.as_deref_mut() {
+                    s.rule_count = backend.rule_count();
                     if let Some(app) = s.apps.iter_mut().find(|x| x.key == key) {
-                        app.blocked = true;
+                        backend.sync_app_rule_state(app);
                     }
                 }
+                let ok = result.is_ok();
+                let detail = match result {
+                    Ok(()) => why,
+                    Err(e) => {
+                        failure = Some(format!("隐私保护阻断失败：{e}"));
+                        format!("{why}；{e}")
+                    }
+                };
                 if let Some(l) = ledger.as_mut() {
                     let _ = l.append(&Record::Action {
                         ts: now_unix(),
                         actor: "privacy".into(),
                         what: "privacy_block".into(),
                         target: key,
-                        detail: why,
-                        ok: true,
+                        detail,
+                        ok,
                     });
                 }
             }
             PrivacyAction::Unblock { key } => {
-                let _ = backend.unblock(&key);
+                let result = backend.unblock(&key);
                 if let Some(s) = snap.as_deref_mut() {
+                    s.rule_count = backend.rule_count();
                     if let Some(app) = s.apps.iter_mut().find(|x| x.key == key) {
-                        app.blocked = false;
+                        backend.sync_app_rule_state(app);
                     }
+                }
+                if let Err(e) = result {
+                    failure = Some(format!("隐私保护解除阻断失败：{e}"));
                 }
             }
             PrivacyAction::Log {
@@ -423,6 +440,7 @@ fn apply_privacy_actions(
             }
         }
     }
+    failure
 }
 
 fn handle_cmd(
@@ -498,7 +516,7 @@ fn handle_cmd(
         ),
         Cmd::ConsentDecision { id, allow } => {
             let actions = privacy.decide(id, allow, now_unix());
-            apply_privacy_actions(actions, backend, ledger, None);
+            let failure = apply_privacy_actions(actions, backend, ledger, None);
             (
                 if allow {
                     "privacy_allow"
@@ -506,9 +524,11 @@ fn handle_cmd(
                     "privacy_deny"
                 },
                 format!("#{id}"),
-                String::new(),
-                true,
-                if allow {
+                failure.clone().unwrap_or_default(),
+                failure.is_none(),
+                if let Some(e) = failure {
+                    e
+                } else if allow {
                     "已允许该应用上传（已记住选择）".to_string()
                 } else {
                     "已拦截该应用上传（已记住选择）".to_string()
@@ -522,7 +542,13 @@ fn handle_cmd(
                 Some(false) => "deny",
                 None => "revoke",
             };
-            ("privacy_set", app, detail.to_string(), true, "已更新上传授权规则".to_string())
+            (
+                "privacy_set",
+                app,
+                detail.to_string(),
+                true,
+                "已更新上传授权规则".to_string(),
+            )
         }
         // 服务模式下 GUI 关闭不应该解除防护；规则留给服务继续执行。
         Cmd::Release => (
@@ -903,9 +929,7 @@ pub fn cli_main() -> i32 {
             install()?;
             Ok("服务已升级并启动".to_string())
         })(),
-        Some("uninstall") => {
-            uninstall().map(|()| "服务已卸载（rules 与账本保留）".to_string())
-        }
+        Some("uninstall") => uninstall().map(|()| "服务已卸载（rules 与账本保留）".to_string()),
         Some("start") => start().map(|()| "服务已启动".to_string()),
         Some("stop") => stop().map(|()| "服务已停止".to_string()),
         Some("query") => match query() {
@@ -926,7 +950,11 @@ pub fn cli_main() -> i32 {
             let exe = args
                 .get(1)
                 .cloned()
-                .or_else(|| std::env::current_exe().ok().map(|p| p.display().to_string()))
+                .or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .map(|p| p.display().to_string())
+                })
                 .unwrap_or_default();
             crate::firewall::selftest(&exe)
                 .map(|()| format!("WFP 自检通过：{exe} 的四条过滤器已建立并立即撤销"))

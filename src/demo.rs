@@ -54,6 +54,7 @@ fn app(d: &D) -> AppNet {
         total_down: d.down_bps as u64,
         connects_per_sec: 0,
         blocked: d.blocked,
+        rule_state: None, // 模拟数据不宣称经过 WFP 验证
         session: String::new(),
         domains: vec![],
         conn_list: vec![],
