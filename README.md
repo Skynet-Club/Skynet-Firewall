@@ -1,7 +1,11 @@
 ﻿# 天网哨兵 · Windows 版（skynet-firewall-for-Windows）
 
+<p align="center"><img src="assets/icon-256.png" width="140" alt="Skynet Firewall"></p>
+
 从 Linux 版 `skynet-firewall` 剥离出来的纯 Windows 实现：看住这台机器上联网的进程，
 并按应用一键断网。没有 `/proc`、eBPF、cgroup、nftables 代码，也不依赖 WSL。
+
+![社交预览](assets/social-preview.png)
 
 - 谁在联网：应用名、厂商、**哪个 Windows 账户**、哪个会话拉起的、占哪个端口、上下行速率
 - 表头上方全机总览：上下行曲线 + 当前值 + 峰值
@@ -19,6 +23,25 @@
 > 只有安装/卸载服务需要一次管理员权限；启动 GUI 不会带控制台窗口。
 > 崩溃日志：GUI 在 `%LOCALAPPDATA%\SkynetFirewall\gui-crash.log`，
 > 服务在 `%ProgramData%\SkynetFirewall\service-crash.log`。
+
+---
+
+## 下载与绿色单文件使用
+
+[Releases](https://github.com/Skynet-Club/skynet-firewall/releases/latest) 提供单文件绿色版
+**`SkynetFirewall.exe`**（约 7 MB，免安装）：
+
+- 双击即用：界面以普通权限启动；本机没有已安装的服务时，会弹**一次** UAC 由它拉起
+  一次性的提权后端——只服务当前界面，关闭界面即退出，不注册系统服务、不留后台进程。
+- 如果之前 `install` 过常驻服务，界面会直接连服务，不再弹 UAC。
+- 规则与账本保存在 `%ProgramData%\SkynetFirewall`，把 exe 放到任何目录都沿用同一份规则。
+- 界面语言默认跟随系统（中文 Windows → 中文，其它 → English）；`FWMON_LANG=en|zh` 可强制指定。
+- 需要开机自启 / 关闭界面后仍持续拦截时，再装常驻服务：
+
+```powershell
+SkynetFirewall.exe install     # 注册 LocalSystem 自启动服务（UAC）
+SkynetFirewall.exe uninstall   # 撤销服务（保留规则与账本）
+```
 
 ---
 
@@ -180,7 +203,7 @@ cargo build --release
 - `src/client.rs`：GUI 侧的管道客户端
 - `src/platform.rs`：Win32 观测后端
 - `src/firewall.rs`：WFP 过滤器 + 持久化 + 断旧连接
-- `src/app.rs`：界面
+- `src/app/`：界面（`mod.rs` 状态与事件循环 + `table` / `detail` / `titlebar` / `views` / `actions` / `mini_view` / `widgets` / `term` / `rule_ui` / `sensors_ui` / `placement`）
 - `src/model.rs`：NDJSON 协议类型
 - `src/ledger.rs`：账本
 - `src/risk.rs`：敏感端口提示

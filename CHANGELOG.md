@@ -2,6 +2,15 @@
 
 ## 0.6.0
 
+- **绿色单文件模式**：没有已安装服务时，界面经 UAC 拉起一次性后端（`portable <界面pid>`），
+  只服务当前界面；界面关闭后端自动退出，不注册服务、不留后台进程。
+- **全量双语化**：中英界面 + 服务/CLI/规则描述全部接入 `i18n`；语言跟随系统，`FWMON_LANG` 可覆盖。
+- **按任务管理器对齐进程图标**：16×16 逻辑像素系统小图标、真实 alpha 通道、像素对齐，深色图标不再被抠空。
+- **修 WFP 真拦截**：app-id 生成前展开 8.3 短名路径（此前这类路径的规则显示已生效却拦不住）；
+  新增 `scripts/wfp-e2e.py` 端到端验收（阻断生效 → 连不通 → 解除 → 恢复 → rules.json 不变）。
+- **性能**：进程元数据与传感器采集 2 秒 TTL 缓存（服务有界面连接时 ~6.3% → ~2.2% 单核）。
+- **主题 token 化**：颜色与字号集中到 `theme.rs`（`theme::font::*`、`theme::term`）。
+- **拆分**：`app/mod.rs` 拆出 `table/detail/titlebar/views/actions/mini_view`。
 - 单 exe 封装：GUI 与 LocalSystem 服务合并为一个 `Skynet-Firewall.exe`，
   无参数是界面、`run` 是服务、`install/upgrade/uninstall/start/stop/query`
   是运维子命令（对齐 Skynet Files 的单文件模式）。
