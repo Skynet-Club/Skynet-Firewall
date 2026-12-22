@@ -5,13 +5,20 @@ use crate::model::{AppNet, Cmd};
 use crate::theme;
 use egui::{pos2, vec2, Color32, CornerRadius, RichText, Sense, Ui, WidgetInfo, WidgetType};
 
-/// 规则开关需要在确认态或回滚的第一帧就到达目标位置，不能复用偏好开关的动画。
-pub(super) fn intent_switch(ui: &mut Ui, on: bool) -> bool {
-    let label = tr("网络拦截", "Network blocking");
-    let galley = ui.painter().layout_no_wrap(label.into(), egui::FontId::proportional(11.0), theme::DIM);
+/// 文字在左、轨道在右的开关，整块（含文字）可点。不播动画：确认态/回滚必须当帧到位。
+pub(super) fn labeled_switch(
+    ui: &mut Ui,
+    label: &str,
+    on: bool,
+    label_color: Color32,
+    hint: &str,
+) -> bool {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), egui::FontId::proportional(11.0), label_color);
     let (hit, response) = ui.allocate_exact_size(vec2(galley.size().x + 38.0, 24.0), Sense::click());
     let rect = egui::Rect::from_center_size(pos2(hit.right() - 13.0, hit.center().y), vec2(26.0, 14.0));
-    ui.painter().galley(pos2(hit.left() + 3.0, hit.center().y - galley.size().y / 2.0), galley, theme::DIM);
+    ui.painter().galley(pos2(hit.left() + 3.0, hit.center().y - galley.size().y / 2.0), galley, label_color);
     let (track, knob_x) = if on {
         (Color32::from_rgb(0x6d, 0xa3, 0x7a), rect.right() - 7.0)
     } else {
@@ -26,7 +33,30 @@ pub(super) fn intent_switch(ui: &mut Ui, on: bool) -> bool {
         on,
         label,
     ));
-    response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("按应用拦截出站及入站连接，不只限制上传。", "Blocks both outgoing and incoming connections for this app, not uploads alone.")).clicked()
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(hint).clicked()
+}
+
+pub(super) fn intent_switch(ui: &mut Ui, on: bool) -> bool {
+    labeled_switch(
+        ui,
+        tr("网络拦截", "Network blocking"),
+        on,
+        theme::DIM,
+        tr("按应用拦截出站及入站连接，不只限制上传。", "Blocks both outgoing and incoming connections for this app, not uploads alone."),
+    )
+}
+
+/// 「关闭进程」开关：上膛（确认态）亮红并改文案，3 秒内再点才真正结束进程。
+pub(super) fn kill_switch(ui: &mut Ui, armed: bool) -> bool {
+    let (label, color) = if armed {
+        (tr("确认关闭", "Confirm close"), theme::DANGER)
+    } else {
+        (tr("关闭进程", "End process"), theme::DIM)
+    };
+    labeled_switch(
+        ui, label, armed, color,
+        tr("强制结束该应用的进程（不可撤销）", "Force this app to quit; cannot be undone"),
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

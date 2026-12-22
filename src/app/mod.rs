@@ -23,7 +23,7 @@ mod sensors_ui;
 mod rule_ui;
 
 use self::sensors_ui::*;
-use self::rule_ui::{intent_switch, rule_actions, rule_status, RuleAction};
+use self::rule_ui::{intent_switch, kill_switch, rule_actions, rule_status, RuleAction};
 use self::term::*;
 use self::widgets::*;
 
@@ -33,9 +33,9 @@ const WAVE_LEN: usize = 120;
 /// 表格行高。
 const ROW_H: f32 = 38.0;
 /// 详情卡上半区最大高度：分割线锚在这里，切换应用/页签时下面的 terminal 不上下窜。
-/// 上半区下面必须留给动作行、分割线、页签和 terminal 的高度（动作 ~42 + 分隔 ~19 + 终端 ~198）。
+/// 上半区下面留给分隔线、页签和 terminal（分隔 ~19 + 终端 ~198）。
 /// 滚动区吃掉除这块外的全部高度，terminal 才贴底、不悬浮。
-const DETAIL_BOTTOM_RESERVED: f32 = 265.0;
+const DETAIL_BOTTOM_RESERVED: f32 = 227.0;
 
 /// 灯熄灭时的颜色：深灰。不亮的时候它就只是一个小圆点，不参与表达方向。
 const LAMP_OFF: Color32 = Color32::from_rgb(0x45, 0x45, 0x45);
@@ -2979,54 +2979,42 @@ impl Sentinel {
                                 }
                             }
                         }
-                        kv(
-                            ui,
-                            "进程",
-                            &format!("{} 个 · PID {}", app.pids.len(), pid_list(&app.pids)),
-                        );
+                        // 进程行：PID 右侧直接放「关闭进程」开关（两步确认，见 kill_confirm）。
+                        {
+                            let confirming = self
+                                .kill_confirm
+                                .as_ref()
+                                .map(|(k, t)| k == &app.key && *t > std::time::Instant::now())
+                                .unwrap_or(false);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                // 标签列与 kv 同宽（78px），值左对齐。
+                                let (lrect, _) = ui.allocate_exact_size(vec2(78.0, 16.0), Sense::hover());
+                                ui.painter().text(
+                                    lrect.left_center(),
+                                    Align2::LEFT_CENTER,
+                                    "进程",
+                                    FontId::proportional(11.0),
+                                    theme::FAINT,
+                                );
+                                let text = format!("{} 个 · PID {}", app.pids.len(), pid_list(&app.pids));
+                                ui.add(
+                                    egui::Label::new(RichText::new(&text).size(11.0).color(theme::DIM))
+                                        .truncate(),
+                                )
+                                .on_hover_text(&text);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.add_enabled_ui(writable, |ui| kill_switch(ui, confirming)).inner {
+                                        kill_req = true;
+                                    }
+                                });
+                            });
+                        }
                         kv_sep(ui);
                         kv(ui, "累计上行", &human_bytes(app.total_up));
                         kv(ui, "累计下行", &human_bytes(app.total_down));
                             });
                     }); // detail_top
-
-                // 进程操作保持独立；网络规则只在上方开关区修改。
-                Frame::NONE
-                    .inner_margin(Margin {
-                        left: 12,
-                        right: 12,
-                        top: 8,
-                        bottom: 8,
-                    })
-                    .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 11.0;
-                    if !writable {
-                        ui.disable();
-                    }
-                    // 关闭进程：第一次点变成「确认关闭」，3 秒内再点才真发信号。
-                    // 杀进程不可逆，值一步误触的代价比多点一次大得多。
-                    let confirming = self
-                        .kill_confirm
-                        .as_ref()
-                        .map(|(k, t)| k == &app.key && *t > std::time::Instant::now())
-                        .unwrap_or(false);
-                    let (ktext, kfg) = if confirming {
-                        (tr("确认关闭", "Confirm close"), theme::DANGER)
-                    } else {
-                        (tr("关闭进程", "End process"), theme::WARN)
-                    };
-                    if action_button(
-                        ui,
-                        ActionIcon::Power,
-                        ktext,
-                        kfg,
-                        tr("强制结束该应用的进程（不可撤销）", "Force this app to quit; cannot be undone"),
-                    ) {
-                        kill_req = true;
-                    }
-                });
-                }); // end actions frame
 
                 ui.add_space(12.0);
                 ui.separator();
@@ -3707,6 +3695,44 @@ mod tests {
         assert!(!is_on(&failure_shapes), "失败快照应实际绘出关闭的开关");
         assert_eq!(s.snap.apps[0].rule_state, initial.apps[0].rule_state);
         assert_eq!(s.notice.as_ref().map(|(text, _)| text.as_str()), initial.notice.as_deref());
+    }
+
+    #[test]
+    fn detail_kill_switch_arms_then_fires() {
+        use egui::epaint::Shape;
+        let ctx = egui::Context::default();
+        let mut s = Sentinel::for_test(Snapshot::default());
+        let tx = fake_link(&mut s);
+        tx.send(serde_json::to_string(&snapshot(true)).unwrap()).unwrap();
+        let draw = |s: &mut Sentinel, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1180.0, 720.0))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| { s.pump(); s.draw(ui); });
+            out.textures_delta.clear();
+            out.shapes
+        };
+        draw(&mut s, vec![]);
+        let shapes = draw(&mut s, vec![]);
+        // 进程行是最下面的一行开关；取 y 最大的 26×14 轨道。
+        let pos = shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Rect(r) if r.rect.size() == vec2(26.0, 14.0) => Some(r.rect.center()),
+            _ => None,
+        }).max_by(|a, b| a.y.total_cmp(&b.y)).expect("进程行的关闭进程开关");
+        let click = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        draw(&mut s, vec![egui::Event::PointerMoved(pos), click(true)]);
+        draw(&mut s, vec![click(false)]);
+        assert!(s.kill_confirm.is_some(), "第一次点只上膛");
+        draw(&mut s, vec![click(true)]);
+        draw(&mut s, vec![click(false)]);
+        assert!(s.kill_confirm.is_none(), "3 秒内再点才真正发送关闭命令");
+        let after = draw(&mut s, vec![]);
+        assert!(after.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+            if t.galley.text() == tr("关闭进程", "End process"))), "开火后开关回到未上膛状态");
     }
 
     #[test]
