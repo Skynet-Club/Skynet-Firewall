@@ -77,6 +77,29 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// 把路径展开成长文件名形式（去掉 8.3 短名）。
+///
+/// WFP 的 `ALE_APP_ID` 由内核按进程映像的全路径生成；用带 8.3 短名的路径
+/// （例如 `C:\Users\SKYNET~1.CLU\AppData\Local\Temp\...`）算出来的 app-id 与真实连接
+/// 的 app-id 对不上，过滤器能挂上（界面显示已生效）却匹配不到任何连接。
+/// 所以 `FwpmGetAppIdFromFileName0` 之前先把路径换成长名。
+fn long_path(exe: &str) -> String {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetLongPathNameW;
+        let src = wide(exe);
+        let mut buf = vec![0u16; 32768];
+        let n = unsafe { GetLongPathNameW(PCWSTR(src.as_ptr()), Some(&mut buf[..])) };
+        if n > 0 && (n as usize) < buf.len() {
+            if let Ok(s) = String::from_utf16(&buf[..n as usize]) {
+                return s;
+            }
+        }
+    }
+    exe.to_string()
+}
+
 /// 四条过滤器对应的层。顺序固定，便于日志和测试。
 fn layers() -> [GUID; 4] {
     [
@@ -419,8 +442,9 @@ impl Guard {
         let exe = exe_from_key(key)
             .filter(|e| absolute_exe(e))
             .ok_or_else(|| "拿不到可执行文件全路径".to_string())?;
+        let exe = long_path(exe);
 
-        let mut path = wide(exe);
+        let mut path = wide(&exe);
         let mut blob: *mut wfp::FWP_BYTE_BLOB = std::ptr::null_mut();
         let code = unsafe { wfp::FwpmGetAppIdFromFileName0(PCWSTR(path.as_mut_ptr()), &mut blob) };
         if code != 0 || blob.is_null() {
@@ -942,5 +966,31 @@ mod tests {
         assert_eq!(l[1], wfp::FWPM_LAYER_ALE_AUTH_CONNECT_V6);
         assert_eq!(l[2], wfp::FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4);
         assert_eq!(l[3], wfp::FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6);
+    }
+
+    /// app-id 由路径生成：带 8.3 短名的路径必须先展开成长名，否则过滤器挂上也不生效。
+    #[cfg(windows)]
+    #[test]
+    fn long_path_expands_8_3_short_names() {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+        let temp = TestDir::new();
+        let long_file = temp.0.join("skynet-long-application-name-test.exe");
+        std::fs::write(&long_file, b"x").unwrap();
+        let long = long_file.to_string_lossy().to_string();
+        let src = wide(&long);
+        let mut buf = vec![0u16; 1024];
+        let n = unsafe { GetShortPathNameW(PCWSTR(src.as_ptr()), Some(&mut buf[..])) };
+        assert!(n > 0, "GetShortPathNameW 失败");
+        let short = String::from_utf16(&buf[..n as usize]).unwrap();
+        // 临时目录本身可能就是短名（如 C:\Users\SKYNET~1.CLU\...），所以拿展开后的长名比。
+        // 有些卷禁用了 8.3 短名，此时 short == long，断言仍然成立（无短名可展开）。
+        let canonical = long_path(&long);
+        assert_eq!(
+            long_path(&short).to_lowercase(),
+            canonical.to_lowercase(),
+            "短名 {short} 应展开回 {canonical}（原始路径 {long}）"
+        );
+        assert!(long_path(&canonical).eq_ignore_ascii_case(&canonical));
     }
 }
