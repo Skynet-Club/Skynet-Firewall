@@ -196,9 +196,15 @@ pub(crate) fn kind_badge(ui: &Ui, kind: AppKind, x: f32, y: f32) -> f32 {
     w
 }
 
-/// 名字列里的应用图标：有真实进程图标就用纹理，没有就空着（不强加占位图标）。
+/// 名字列里的应用图标：16×16 逻辑像素，与 Windows 任务管理器进程列表同尺寸。
+/// 纹理是系统「小图标」（16 逻辑像素 × 当前 DPI），150% 下 24 物理像素画进 24 物理像素，
+/// 1:1 不缩放；起点吸附到物理像素网格，避免小数偏移被双线性滤波糊掉。
+/// 没有真实进程图标就空着（不强加占位图标）。
 pub(crate) fn app_icon(ui: &Ui, tex: Option<&egui::TextureHandle>, x: f32, y: f32) -> f32 {
-    let r = Rect::from_center_size(pos2(x + 10.0, y), vec2(20.0, 20.0));
+    const SIZE: f32 = 16.0;
+    let ppp = ui.ctx().pixels_per_point();
+    let snap = |v: f32| (v * ppp).round() / ppp;
+    let r = Rect::from_min_size(pos2(snap(x), snap(y - SIZE * 0.5)), vec2(SIZE, SIZE));
     if let Some(t) = tex {
         ui.painter().image(
             t.id(),
@@ -207,7 +213,7 @@ pub(crate) fn app_icon(ui: &Ui, tex: Option<&egui::TextureHandle>, x: f32, y: f3
             Color32::WHITE,
         );
     }
-    21.0
+    SIZE
 }
 
 pub(crate) fn sparkline(ui: &Ui, rect: Rect, up: &[f64], down: &[f64], blocked: bool) {

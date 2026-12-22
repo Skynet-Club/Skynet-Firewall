@@ -40,7 +40,10 @@ fn decode_icon(png_bytes: &[u8]) -> Option<egui::ColorImage> {
 }
 
 /// 从可执行文件提取真实进程图标（Windows Shell API）。
-/// 返回 RGBA；拿不到（文件不存在、无颜色位图）就返回 None，上层退回占位图标。
+/// 返回 RGBA；拿不到（文件不存在、无颜色位图）就返回 None，上层留空。
+///
+/// 取系统「小图标」（16 逻辑像素 × 当前 DPI：150% 下 24×24），和任务管理器进程列表里
+/// 的图标同一来源、同一尺寸；列表里按 16×16 逻辑像素 1:1 画，不缩放所以不糊。
 #[cfg(windows)]
 pub(crate) fn extract_exe_icon(exe: &str) -> Option<ColorImage> {
     use std::mem::{size_of, zeroed};
@@ -50,8 +53,14 @@ pub(crate) fn extract_exe_icon(exe: &str) -> Option<ColorImage> {
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
     };
     use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
-    use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
+    use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON};
     use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, ICONINFO};
+
+    // Shell 图标缓存不是线程安全的：并发调用 SHGetFileInfoW 会间歇性返回空 hIcon
+    // （实测多线程首次调用即失败）。列表只在 UI 线程串行取图标，这里再加一把锁，
+    // 测试并行跑或以后做后台预取时都不会踩到。
+    static ICON_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ICON_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let wide: Vec<u16> = exe.encode_utf16().chain(std::iter::once(0)).collect();
     let mut shfi: SHFILEINFOW = unsafe { zeroed() };
@@ -61,7 +70,7 @@ pub(crate) fn extract_exe_icon(exe: &str) -> Option<ColorImage> {
             FILE_FLAGS_AND_ATTRIBUTES(0),
             Some(&mut shfi),
             size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_LARGEICON,
+            SHGFI_ICON | SHGFI_SMALLICON,
         )
     };
     if ret == 0 || shfi.hIcon.0.is_null() {
@@ -143,7 +152,12 @@ pub(crate) fn extract_exe_icon(exe: &str) -> Option<ColorImage> {
         let _ = DestroyIcon(hicon);
     }
 
-    // BGRA → RGBA，alpha 用「黑色=透明」启发式。
+    // BGRA → RGBA。alpha 优先用 32bpp 位图自带的透明通道：只要出现 alpha==0 且存在
+    // alpha!=0 的像素，就认为位图带真实透明通道（cmd.exe 这类图标的黑色主体才不会被抠空）；
+    // 全 0 或全 255 说明没有 alpha 通道，才退回「黑色=透明」启发式。
+    // 不能用 GetDIBits 的 AND mask：部分 exe 上它全 0，整个图标会变不透明黑底。
+    let has_alpha = color.as_chunks::<4>().0.iter().any(|p| p[3] == 0)
+        && color.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
     let mut rgba = vec![0u8; (w * h * 4) as usize];
     for y in 0..h as usize {
         for x in 0..w as usize {
@@ -152,11 +166,14 @@ pub(crate) fn extract_exe_icon(exe: &str) -> Option<ColorImage> {
             rgba[dst] = color[src + 2]; // R
             rgba[dst + 1] = color[src + 1]; // G
             rgba[dst + 2] = color[src]; // B
-            // alpha 用「黑色 = 透明」的启发式：图标不透明区域基本非黑、透明区域基本是黑。
-            // 单色 AND 掩码的 GetDIBits 在部分 exe 上拿到全 0，会导致整个图标不透明、露出黑底；
-            // 直接按颜色判最稳，不会出现黑底。
             let is_black = color[src] == 0 && color[src + 1] == 0 && color[src + 2] == 0;
-            rgba[dst + 3] = if is_black { 0 } else { 255 };
+            rgba[dst + 3] = if has_alpha {
+                color[src + 3]
+            } else if is_black {
+                0
+            } else {
+                255
+            };
         }
     }
     Some(egui::ColorImage::from_rgba_unmultiplied(
@@ -211,10 +228,35 @@ mod tests {
             .expect("explorer.exe 应该能提取出图标");
         let [w, h] = img.size;
         assert!(w > 0 && h > 0, "图标尺寸异常 {w}x{h}");
+        assert_eq!(w, h, "图标应为正方形");
+        // 小图标：16 逻辑像素 × 当前 DPI（100% 16、150% 24、200% 32）。取大图标会到 48。
+        assert!(
+            (16..=32).contains(&w),
+            "应为系统小图标（16 逻辑像素 × DPI），实际 {w}x{h}"
+        );
         let opaque = img.pixels.iter().any(|p| p.a() > 0);
         assert!(opaque, "图标全透明，遮罩合并可能错了");
 
         // 不存在的路径返回 None，且不 panic
         assert!(extract_exe_icon("C:\\does\\not\\exist\\no-such.exe").is_none());
+    }
+
+    /// cmd.exe 的图标是黑色控制台窗口。曾经的「黑色=透明」启发式会把它的主体抠成透明；
+    /// 32bpp 位图自带 alpha 时应保留不透明黑色像素。
+    #[cfg(windows)]
+    #[test]
+    fn extract_exe_icon_uses_bitmap_alpha_and_keeps_opaque_black() {
+        let img = extract_exe_icon("C:\\Windows\\System32\\cmd.exe").expect("cmd.exe 图标");
+        let black_opaque = img
+            .pixels
+            .iter()
+            .filter(|p| p.a() > 0 && p.r() == 0 && p.g() == 0 && p.b() == 0)
+            .count();
+        assert!(
+            black_opaque > 0,
+            "有 alpha 通道时不应把不透明黑色当透明抠掉"
+        );
+        // 仍要有真正的透明区域（图标四角不是满铺方块）
+        assert!(img.pixels.iter().any(|p| p.a() == 0), "图标应有透明区域");
     }
 }

@@ -2547,7 +2547,7 @@ impl Sentinel {
                         self.app_icons.get(&app.exe).and_then(|t| t.as_ref()),
                         name_x,
                         y,
-                    ) + 4.0;
+                    ) + 7.0;
                     // 监听敏感端口的应用名字用警示色，扫一眼就能挑出来。
                     let has_risk = app
                         .listen_ports
