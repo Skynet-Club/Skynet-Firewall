@@ -933,21 +933,15 @@ impl Sentinel {
         else {
             return;
         };
-        // 只统计「terminal 窗体里真正显示出来的行」：跟终端同源（terminal_history.rows），
-        // 被拦截应用的终端按设计是空的、没有行，灯就不能亮。以前直接扫 app.conn_list，
-        // 导致终端一片空白/全 0B 时两盏灯还在自己闪。
+        // 只统计「terminal 本次观测刚滚出来的行」（fresh）：终端同源（terminal_history.lines，
+        // 跟终端显示的页签一致），被拦截应用的终端按设计是空的、没有行，灯就不能亮；
+        // 向上回溯的历史行是冻结的旧速率，也不能拿来点灯。
         let demo = self.feed == Feed::Demo;
         let (mut up, mut down) = (0.0_f64, 0.0_f64);
-        {
-            let (tcp, udp) = self.terminal_history.rows(app, demo);
-            let shown: &[&Conn] = match self.conn_tab {
-                ConnTab::Tcp => tcp.as_slice(),
-                ConnTab::Udp => udp.as_slice(),
-            };
-            for c in shown {
-                up += c.up_bps;
-                down += c.down_bps;
-            }
+        let fresh = self.terminal_history.lines(app, self.conn_tab, demo);
+        for l in fresh.iter().filter(|l| l.fresh) {
+            up += l.conn.up_bps;
+            down += l.conn.down_bps;
         }
         // 1 B/s 以下算「没动」：采样噪声不该让灯一直闪
         let now = std::time::Instant::now();
@@ -1702,9 +1696,13 @@ mod tests {
             tx.send(serde_json::to_string(snap).unwrap()).unwrap();
         }
         frame(&ctx, &mut s, vec![]);
-        let (rows, _) = s.terminal_history.rows(&s.snap.apps[0], false);
-        let peers: Vec<_> = rows.iter().map(|row| row.peer.as_str()).collect();
-        assert_eq!(peers, ["B", "A"], "同一绘制帧里先断开的端点应作为新连接排在末尾");
+        let rows = s.terminal_history.lines(&s.snap.apps[0], ConnTab::Tcp, false);
+        let peers: Vec<_> = rows.iter().map(|row| row.conn.peer.as_str()).collect();
+        assert_eq!(
+            peers,
+            ["A", "B", "A"],
+            "终端是滚动日志：断开的 A 留在回溯里，重连的 A 作为新事件追加在末尾"
+        );
     }
 
     #[test]

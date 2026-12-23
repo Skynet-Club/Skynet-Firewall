@@ -298,9 +298,30 @@ impl TerminalOrder {
     }
 }
 
+/// 终端向上回溯的最大条数：窗体只露 8 行，其余滚在历史里。
+pub(super) const TERM_BACKLOG: usize = 60;
+
+/// 终端里的一行：连接在「记下那一刻」的快照（速率按那一刻冻结），
+/// `fresh` 表示它是最近一次观测刚追加的——只有新滚出来的行才有资格点亮方向灯。
+#[derive(Clone)]
+pub(super) struct TermLine {
+    pub conn: Conn,
+    pub fresh: bool,
+}
+
+/// 每个应用一份终端滚动日志。终端的语义是「向上滚动的信息流」：
+/// 新出现的连接、状态变化、正在传输（≥1 B/s）各追加一行，最新在最底，最多留 60 行，
+/// 更旧的挤出去。空闲且没变化的连接不重复追加，免得 500 ms 一条把回溯冲光。
+#[derive(Default)]
+struct AppLog {
+    order: TerminalOrder,
+    lines: std::collections::VecDeque<TermLine>,
+    seen: std::collections::HashMap<Endpoint, String>,
+}
+
 #[derive(Default)]
 pub(super) struct TerminalHistory {
-    apps: std::collections::HashMap<String, TerminalOrder>,
+    apps: std::collections::HashMap<String, AppLog>,
 }
 
 impl TerminalHistory {
@@ -308,20 +329,58 @@ impl TerminalHistory {
     pub(super) fn observe(&mut self, snap: &crate::model::Snapshot) {
         let mut previous = std::mem::take(&mut self.apps);
         for app in &snap.apps {
-            let mut order = previous.remove(&app.key).unwrap_or_default();
-            order.indices(&app.conn_list);
-            self.apps.insert(app.key.clone(), order);
+            let mut log = previous.remove(&app.key).unwrap_or_default();
+            for l in log.lines.iter_mut() {
+                l.fresh = false;
+            }
+            if app.blocked {
+                log.seen.clear();
+                log.order = TerminalOrder::default();
+                self.apps.insert(app.key.clone(), log);
+                continue;
+            }
+            let idx = log.order.indices(&app.conn_list).to_vec();
+            let mut seen = std::collections::HashMap::with_capacity(idx.len());
+            for &i in &idx {
+                let c = &app.conn_list[i];
+                let ep = (c.proto.clone(), c.local_addr.clone(), c.local_port, c.peer.clone());
+                let changed = log.seen.get(&ep) != Some(&c.state);
+                let moving = c.up_bps >= 1.0 || c.down_bps >= 1.0;
+                if changed || moving {
+                    log.lines.push_back(TermLine { conn: c.clone(), fresh: true });
+                    while log.lines.len() > TERM_BACKLOG {
+                        log.lines.pop_front();
+                    }
+                }
+                seen.insert(ep, c.state.clone());
+            }
+            log.seen = seen;
+            self.apps.insert(app.key.clone(), log);
         }
     }
 
-    pub(super) fn rows<'a>(&self, app: &'a crate::model::AppNet, demo: bool) -> (Vec<&'a Conn>, Vec<&'a Conn>) {
-        if app.blocked { return Default::default(); }
+    /// 当前页签要显示的行（最旧 → 最新）。真实模式读滚动日志；
+    /// 演示模式直接看快照里的仿真连接（demo_push_term 每 900 ms 追加一条、封顶 8 条）。
+    pub(super) fn lines(&self, app: &crate::model::AppNet, tab: ConnTab, demo: bool) -> Vec<TermLine> {
+        if app.blocked {
+            return Vec::new();
+        }
+        let want_tcp = tab == ConnTab::Tcp;
         if !demo {
-            if let Some(order) = self.apps.get(&app.key) {
-                return order.rows.iter().map(|&i| &app.conn_list[i]).partition(|c| c.proto == "tcp");
+            if let Some(log) = self.apps.get(&app.key) {
+                return log
+                    .lines
+                    .iter()
+                    .filter(|l| (l.conn.proto == "tcp") == want_tcp)
+                    .cloned()
+                    .collect();
             }
         }
-        app.conn_list.iter().partition(|c| c.proto == "tcp")
+        app.conn_list
+            .iter()
+            .filter(|c| (c.proto == "tcp") == want_tcp)
+            .map(|c| TermLine { conn: c.clone(), fresh: true })
+            .collect()
     }
 }
 
@@ -622,9 +681,74 @@ mod tests {
         assert_eq!(split_peer("no-port"), ("no-port".into(), "".into()));
     }
 
+    /// 终端滚动日志：新出现的连接、状态变化、正在传输（≥1 B/s）各追加一行，最新在最底，
+    /// 最多留 `TERM_BACKLOG`=60 条；空闲且没变化的不重复追加，历史行冻结速率、不算 fresh。
     #[test]
-    fn terminal_keeps_survivors_and_appends_new_or_reopened_endpoints() {
-        let conn = |proto: &str, port| Conn {
+    fn terminal_log_scrolls_up_and_keeps_last_60_lines() {
+        use crate::model::{AppNet, Snapshot};
+        let conn = |port: u16, rate: f64| Conn {
+            proto: "tcp".into(),
+            local_port: port,
+            state: "ESTAB".into(),
+            up_bps: rate,
+            ..Default::default()
+        };
+        let app = |conns: Vec<Conn>| AppNet {
+            key: "k".into(),
+            name: "t".into(),
+            conn_list: conns,
+            ..Default::default()
+        };
+        let snap = |a: &AppNet| {
+            let mut s = Snapshot::default();
+            s.apps.push(a.clone());
+            s
+        };
+        let mut h = TerminalHistory::default();
+
+        // 帧 1：新连接出现 → 各记一行（含 0 流量的空闲连接）
+        let a = app(vec![conn(1, 0.0), conn(2, 0.0)]);
+        h.observe(&snap(&a));
+        let rows = h.lines(&a, ConnTab::Tcp, false);
+        assert_eq!(rows.iter().map(|l| l.conn.local_port).collect::<Vec<_>>(), [1, 2]);
+        assert!(rows.iter().all(|l| l.fresh), "刚追加的行是 fresh");
+
+        // 帧 2：没流量也没变化 → 不追加，旧行降级为历史（灯不该被旧行点亮）
+        h.observe(&snap(&a));
+        let rows = h.lines(&a, ConnTab::Tcp, false);
+        assert_eq!(rows.len(), 2, "空闲连接不能每帧重复追加，否则 60 条回溯会被冲光");
+        assert!(rows.iter().all(|l| !l.fresh));
+
+        // 帧 3：有流量了 → 追加一行新速率，旧行仍留在上面
+        let moving = app(vec![conn(1, 0.0), conn(2, 777.0)]);
+        h.observe(&snap(&moving));
+        let rows = h.lines(&moving, ConnTab::Tcp, false);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].conn.local_port, 2);
+        assert_eq!(rows[2].conn.up_bps, 777.0);
+        assert!(rows[2].fresh && !rows[0].fresh);
+
+        // 连续 70 帧有流量 → 最多留 60 条，最旧的从顶上挤出去，最新的在底
+        for i in 0..70 {
+            let m = app(vec![conn(2, 800.0 + i as f64)]);
+            h.observe(&snap(&m));
+        }
+        let last = app(vec![conn(2, 869.0)]);
+        let rows = h.lines(&last, ConnTab::Tcp, false);
+        assert_eq!(rows.len(), TERM_BACKLOG);
+        assert_eq!(rows.last().unwrap().conn.up_bps, 869.0, "最新一条在最底");
+
+        // 状态变化也算事件：同一连接换成 CLOSE-WAIT 追加一行
+        let mut closing = conn(2, 0.0);
+        closing.state = "CLOSE-WAIT".into();
+        let c = app(vec![closing]);
+        h.observe(&snap(&c));
+        let rows = h.lines(&c, ConnTab::Tcp, false);
+        assert_eq!(rows.last().unwrap().conn.state, "CLOSE-WAIT");
+    }
+
+    #[test]
+    fn terminal_keeps_survivors_and_appends_new_or_reopened_endpoints() {        let conn = |proto: &str, port| Conn {
             proto: proto.into(), local_addr: "::1".into(), local_port: port,
             ..Default::default()
         };

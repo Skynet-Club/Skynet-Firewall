@@ -295,7 +295,18 @@ impl Sentinel {
                 ui.add_space(6.0);
 
                 let demo_term = self.feed == Feed::Demo;
-                let (tcp, udp) = self.terminal_history.rows(&app, demo_term);
+                // 页签上的计数看当前连接数；终端里显示的是滚动回溯的日志行。
+                let (mut tcp_n, mut udp_n) = (0usize, 0usize);
+                if !app.blocked {
+                    for c in &app.conn_list {
+                        if c.proto == "tcp" {
+                            tcp_n += 1;
+                        } else {
+                            udp_n += 1;
+                        }
+                    }
+                }
+                let shown_lines = self.terminal_history.lines(&app, self.conn_tab, demo_term);
 
                 // 终端窗体：头部（TCP/UDP 开关 + 方向灯）和连接行包在同一块绿底里，
                 // 对齐 Demo 的 .terminal-panel（head 和 body 一起）。
@@ -313,7 +324,7 @@ impl Sentinel {
                     let dir_w = (head_w - 2.0 * gap) * 0.25;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
-                        if let Some(t) = proto_switch(ui, self.conn_tab, tcp.len(), udp.len(), seg_w) {
+                        if let Some(t) = proto_switch(ui, self.conn_tab, tcp_n, udp_n, seg_w) {
                             new_tab = Some(t);
                         }
                         let now = std::time::Instant::now();
@@ -338,11 +349,6 @@ impl Sentinel {
                     });
                     ui.add_space(TERM_HEAD_BODY_GAP);
 
-                    let shown: &[&Conn] = if self.conn_tab == ConnTab::Tcp {
-                        &tcp
-                    } else {
-                        &udp
-                    };
                     let empty_hint = match self.conn_tab {
                         ConnTab::Tcp => tr("  没有 tcp 连接", "  no tcp connections"),
                         ConnTab::Udp => tr("  没有 udp 连接", "  no udp connections"),
@@ -357,20 +363,20 @@ impl Sentinel {
                     ui.scope_builder(
                         egui::UiBuilder::new().max_rect(body_rect),
                         |ui| {
-                            if shown.is_empty() {
+                            if shown_lines.is_empty() {
                                 ui.label(
                                     RichText::new(empty_hint)
                                         .monospace()
                                         .size(theme::font::SMALL)
                                         .color(MATRIX_DIM),
                                 );
-                            } else if shown.len() as f32 * CONN_ROW_H <= TERM_BODY_H {
+                            } else if shown_lines.len() as f32 * CONN_ROW_H <= TERM_BODY_H {
                                 // 不足一屏：demo 和真实数据都把留白放上面。
                                 ui.spacing_mut().item_spacing.y = 0.0;
-                                let pad = (TERM_BODY_H - shown.len() as f32 * CONN_ROW_H).max(0.0);
+                                let pad = (TERM_BODY_H - shown_lines.len() as f32 * CONN_ROW_H).max(0.0);
                                 ui.add_space(pad);
-                                for c in shown {
-                                    conn_row(ui, c, self.conn_dirs);
+                                for l in &shown_lines {
+                                    conn_row(ui, &l.conn, self.conn_dirs);
                                 }
                             } else {
                                 // show_rows 只渲染可见范围：浏览器这种几百条连接的应用，
@@ -379,10 +385,10 @@ impl Sentinel {
                                     .id_salt(("connterm", &app.key, self.conn_tab == ConnTab::Tcp))
                                     .auto_shrink([false, false])
                                     .stick_to_bottom(true)
-                                    .show_rows(ui, CONN_ROW_H, shown.len(), |ui, range| {
+                                    .show_rows(ui, CONN_ROW_H, shown_lines.len(), |ui, range| {
                                         for i in range {
-                                            if let Some(c) = shown.get(i) {
-                                                conn_row(ui, c, self.conn_dirs);
+                                            if let Some(l) = shown_lines.get(i) {
+                                                conn_row(ui, &l.conn, self.conn_dirs);
                                             }
                                         }
                                     });
