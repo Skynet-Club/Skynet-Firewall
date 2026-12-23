@@ -349,7 +349,7 @@ pub(crate) const STATE_W: f32 = 66.0;
 /// 方向速率块宽：两格各放 `↑88.3K` / `↓4.1K`，红=上行、绿=下行。
 pub(crate) const RATES_W: f32 = 72.0;
 /// 列间距。
-pub(crate) const TERM_GAP: f32 = 4.0;
+pub(crate) const TERM_GAP: f32 = 3.0;
 
 /// 单向速率的短标签（不带 /s）：`467B` / `4.1K` / `88K` / `1.2M`，最多 4 个字符，
 /// 保证 `↑88.3K` 这种一格放得下，速率列不会把对端顶掉。
@@ -500,14 +500,14 @@ mod tests {
     #[test]
     #[allow(clippy::assertions_on_constants)]
     fn conn_row_columns_do_not_overlap() {
-        // 终端内宽 = 详情卡 332 - 终端左右内边距 12×2。
-        let total = 308.0_f32;
+        // 终端内宽按实测取保守值（详情卡 332 - 终端左右内边距 12×2 - 边框/取整 ≈ 304）。
+        let total = 304.0_f32;
         let state_x = total - STATE_W;
         let rates_x = state_x - TERM_GAP - RATES_W;
         let peer_x = PA_W + TERM_GAP;
         let peer_w = rates_x - TERM_GAP - peer_x;
         // 对端列仍有足够宽度
-        assert!(peer_w > 100.0, "对端列太窄 {peer_w}");
+        assert!(peer_w > 105.0, "对端列太窄 {peer_w}");
 
         // 对端:端口（含 IPv4、IPv6 与域名三种极端），截断后也必须落进对端列宽
         for peer in [
