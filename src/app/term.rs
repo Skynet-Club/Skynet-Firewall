@@ -3,7 +3,7 @@
 //! 从 `app/mod.rs` 拆出。`Dir` / `ConnDirs` / `ConnTab` 仍留在 mod.rs（`Sentinel` 的字段
 //! 也用它），这里通过 `super::` 取用；文本截断与灯的颜色复用 `widgets`。
 
-use super::widgets::{char_w, fit_text, lamp_color};
+use super::widgets::{fit_text, lamp_color};
 use super::{ConnDirs, ConnTab, Dir, LAMP_OFF};
 use crate::model::Conn;
 use crate::i18n::tr;
@@ -325,17 +325,6 @@ impl TerminalHistory {
     }
 }
 
-/// 方向开关只影响活动着色，不影响行顺序。
-pub(crate) fn conn_metric(c: &Conn, dirs: ConnDirs) -> f64 {
-    if dirs.up && dirs.down {
-        c.up_bps + c.down_bps
-    } else if dirs.up {
-        c.up_bps
-    } else {
-        c.down_bps
-    }
-}
-
 /// 包数的短格式：1234 → `1.2k`，免得顶栏被一串数字撑开。
 #[allow(dead_code)]
 pub(crate) fn compact_num(n: u64) -> String {
@@ -354,44 +343,73 @@ pub(crate) const CONN_ROW_H: f32 = 18.0;
 // 连接行的列布局。本地端口列定宽，右三列（状态→远端端口→对端）锚定右缘，
 // 对端列吃剩余宽度。绘制与测试共用同一组数。
 /// 本地端口列宽：放得下 5 位端口 + 右对齐的箭头。
-pub(crate) const PA_W: f32 = 54.0;
-/// 远端端口列宽。
-pub(crate) const RPORT_W: f32 = 46.0;
+pub(crate) const PA_W: f32 = 44.0;
 /// 状态列宽：放得下「关闭等待」四字。
-pub(crate) const STATE_W: f32 = 70.0;
+pub(crate) const STATE_W: f32 = 66.0;
+/// 方向速率块宽：两格各放 `↑88.3K` / `↓4.1K`，红=上行、绿=下行。
+pub(crate) const RATES_W: f32 = 72.0;
 /// 列间距。
 pub(crate) const TERM_GAP: f32 = 4.0;
 
-/// 画一行连接：`端口 -> 对端 -> 远端端口  状态`。分栏对齐 Demo 的 term-row。
+/// 单向速率的短标签（不带 /s）：`467B` / `4.1K` / `88K` / `1.2M`，最多 4 个字符，
+/// 保证 `↑88.3K` 这种一格放得下，速率列不会把对端顶掉。
+pub(crate) fn short_rate(bps: f64) -> String {
+    if bps < 1000.0 {
+        format!("{bps:.0}B")
+    } else if bps < 1e6 {
+        let v = bps / 1e3;
+        if v < 10.0 {
+            format!("{v:.1}K")
+        } else {
+            format!("{v:.0}K")
+        }
+    } else if bps < 1e9 {
+        let v = bps / 1e6;
+        if v < 10.0 {
+            format!("{v:.1}M")
+        } else {
+            format!("{v:.0}M")
+        }
+    } else {
+        format!("{:.1}G", bps / 1e9)
+    }
+}
+
+/// 行色跟着这条连接自己的上下行走向：上行有量且不小于下行 → 红；
+/// 下行有量 → 绿；都没动 → 中性灰。被关掉的方向不参与判断。
+pub(crate) fn row_color(c: &Conn, dirs: ConnDirs) -> Color32 {
+    let up = if dirs.up { c.up_bps } else { 0.0 };
+    let down = if dirs.down { c.down_bps } else { 0.0 };
+    if up < 1.0 && down < 1.0 {
+        theme::DIM
+    } else if up >= down {
+        TERM_UP
+    } else {
+        TERM_DOWN
+    }
+}
+
+/// 画一行连接：`端口 -> 对端:远端端口   ↑上行 ↓下行   状态`。
 ///
-/// 行色跟这条连接自己的方向走：上行多就是红、下行多就是绿、都没动就是灰。
-/// 一行行的颜色即读得出「谁在上传、谁在下载」，不再靠行尾的速率数字。
+/// 行色跟这条连接自己的方向走：上行多就是红、下行多就是绿、都没动就是灰；
+/// 右侧两格速率各自上色（上行红、下行绿），一行行读得出「谁在上传、谁在下载」。
 pub(crate) fn conn_row(ui: &mut Ui, c: &Conn, dirs: ConnDirs) {
     let total = ui.available_width();
-    // 右三列锚定右缘：状态（70）→ 远端端口（46）→ 对端（弹性），最左是本地端口（54）。
+    // 右三列锚定右缘：状态 → 速率块 → 对端（弹性），最左是本地端口。
     let state_x = total - STATE_W;
-    let rport_x = state_x - TERM_GAP - RPORT_W;
+    let rates_x = state_x - TERM_GAP - RATES_W;
     let peer_x = PA_W + TERM_GAP;
-    let peer_w = (rport_x - TERM_GAP - peer_x).max(0.0);
+    let peer_w = (rates_x - TERM_GAP - peer_x).max(0.0);
 
-    let (rect, _) = ui.allocate_exact_size(vec2(total, CONN_ROW_H), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(total, CONN_ROW_H), Sense::hover());
     let p = ui.painter();
     let cy = rect.center().y;
     let x = rect.left();
 
     let (port, peer, rport, state) = conn_parts(c);
-    // 行色跟着这条连接自己的上下行走向：都没动就退回中性灰。
-    let main = if conn_metric(c, dirs) < 1.0 {
-        theme::DIM
-    } else if dirs.up && (!dirs.down || c.up_bps > c.down_bps) {
-        TERM_UP
-    } else {
-        TERM_DOWN
-    };
+    let main = row_color(c, dirs);
 
     let mono = FontId::monospace(theme::font::TINY);
-    // 箭头两个 ASCII 字符的宽，对端截断时要给它让位。
-    let arrow_w = 2.0 * char_w('-', 10.0);
     p.text(pos2(x, cy), Align2::LEFT_CENTER, port, mono.clone(), main);
     p.text(
         pos2(x + PA_W, cy),
@@ -400,22 +418,49 @@ pub(crate) fn conn_row(ui: &mut Ui, c: &Conn, dirs: ConnDirs) {
         mono.clone(),
         theme::FAINT,
     );
+    // 对端与远端端口合并成一列（`221.204.188.56:443`），把省下的宽度让给上下行速率。
+    let host = if rport.is_empty() || rport == "—" {
+        peer
+    } else {
+        format!("{peer}:{rport}")
+    };
+    let host_full = host.clone();
+    let host = fit_text(&host, peer_w, 10.0);
     p.text(
         pos2(x + peer_x, cy),
         Align2::LEFT_CENTER,
-        fit_text(&peer, (peer_w - arrow_w).max(0.0), 10.5),
+        &host,
         mono.clone(),
         main,
     );
+
+    // 方向速率：红=上行数据、绿=下行数据；该方向没数据或灯已关就压成暗绿。
+    let up_txt = format!("↑{}", short_rate(c.up_bps));
+    let up_col = if dirs.up && c.up_bps >= 1.0 {
+        TERM_UP
+    } else {
+        MATRIX_DIM
+    };
+    p.text(pos2(x + rates_x, cy), Align2::LEFT_CENTER, up_txt, mono.clone(), up_col);
+    let dn_txt = format!("↓{}", short_rate(c.down_bps));
+    let dn_col = if dirs.down && c.down_bps >= 1.0 {
+        TERM_DOWN
+    } else {
+        MATRIX_DIM
+    };
     p.text(
-        pos2(x + rport_x - TERM_GAP, cy),
-        Align2::RIGHT_CENTER,
-        "->",
+        pos2(x + rates_x + RATES_W * 0.5, cy),
+        Align2::LEFT_CENTER,
+        dn_txt,
         mono.clone(),
-        theme::FAINT,
+        dn_col,
     );
-    p.text(pos2(x + rport_x, cy), Align2::LEFT_CENTER, rport, mono.clone(), main);
     p.text(pos2(x + state_x, cy), Align2::LEFT_CENTER, state, mono, MATRIX_DIM);
+    resp.on_hover_text(format!(
+        "{host_full}  ↑{} ↓{}",
+        short_rate(c.up_bps),
+        short_rate(c.down_bps)
+    ));
 }
 
 pub(crate) fn kv_sep(ui: &mut Ui) {
@@ -451,37 +496,88 @@ mod tests {
     use crate::model::Conn;
 
     /// 连接行的列不许互相压盖：这是「详情卡错位」的直接判据。
-    /// 本地端口列定宽，右三列锚定右缘，对端列吃剩余宽度。
+    /// 本地端口列定宽，右三列（状态 / 速率块 / 对端）锚定右缘，对端列吃剩余宽度。
     #[test]
     #[allow(clippy::assertions_on_constants)]
     fn conn_row_columns_do_not_overlap() {
-        // 模拟终端最窄的情形：详情卡内容宽度只有 260px。
-        let total = 260.0_f32;
+        // 终端内宽 = 详情卡 332 - 终端左右内边距 12×2。
+        let total = 308.0_f32;
         let state_x = total - STATE_W;
-        let rport_x = state_x - TERM_GAP - RPORT_W;
+        let rates_x = state_x - TERM_GAP - RATES_W;
         let peer_x = PA_W + TERM_GAP;
-        let peer_w = rport_x - TERM_GAP - peer_x;
-        // 对端列仍有正宽度可用
-        assert!(peer_w > 40.0, "对端列太窄 {peer_w}");
+        let peer_w = rates_x - TERM_GAP - peer_x;
+        // 对端列仍有足够宽度
+        assert!(peer_w > 100.0, "对端列太窄 {peer_w}");
 
-        // 再长的对端（含 IPv6 与域名两种极端），截断后也必须落进对端列宽
-        let arrow_w = 2.0 * char_w('-', 10.5);
+        // 对端:端口（含 IPv4、IPv6 与域名三种极端），截断后也必须落进对端列宽
         for peer in [
-            "218.11.15.33",
-            "2409:8c00:8401:abcd:ffff::1",
-            "slardar-bd.feishu.cn.queniukw.com",
+            "221.204.188.56:443",
+            "2409:8c00:8401:abcd:ffff::1:443",
+            "slardar-bd.feishu.cn.queniukw.com:443",
         ] {
-            let out = fit_text(peer, peer_w - arrow_w, 10.5);
-            let w: f32 = out.chars().map(|c| char_w(c, 10.5)).sum();
-            assert!(w <= peer_w - arrow_w, "{peer} 截断成 {out} 后仍超宽 {w}");
+            let out = fit_text(peer, peer_w, 10.0);
+            let w: f32 = out.chars().map(|c| char_w(c, 10.0)).sum();
+            assert!(w <= peer_w, "{peer} 截断成 {out} 后仍超宽 {w}");
         }
+
+        // 5 位端口 + 右对齐箭头必须收进端口列
+        let w: f32 = "54269".chars().map(|c| char_w(c, 10.0)).sum::<f32>()
+            + 2.0 * char_w('-', 10.0);
+        assert!(w <= PA_W, "端口列放不下 5 位端口 + 箭头 {w} > {PA_W}");
 
         // 最长的状态（关闭等待 = 4 字）也必须收进状态列
         let w: f32 = state_label("CLOSE-WAIT")
             .chars()
-            .map(|c| char_w(c, 10.5))
+            .map(|c| char_w(c, 10.0))
             .sum();
         assert!(w <= STATE_W, "状态「关闭等待」超宽 {w} > {STATE_W}");
+
+        // 速率格：`↑8.3K` 这种最长 5 个字符（箭头全宽 + 4 ASCII）放得下一半宽度
+        let w: f32 = "↑8.3K".chars().map(|c| char_w(c, 10.0)).sum();
+        assert!(w <= RATES_W * 0.5, "速率格放不下 ↑8.3K: {w} > {}", RATES_W * 0.5);
+    }
+
+    /// 速率短标签：最多 4 个字符，方向箭头另算。
+    #[test]
+    fn short_rate_formats_compactly() {
+        assert_eq!(short_rate(0.0), "0B");
+        assert_eq!(short_rate(467.1), "467B");
+        assert_eq!(short_rate(4_100.0), "4.1K");
+        assert_eq!(short_rate(88_300.0), "88K");
+        assert_eq!(short_rate(1_200_000.0), "1.2M");
+        assert_eq!(short_rate(2_500_000_000.0), "2.5G");
+        for v in [0.0, 999.0, 1e3, 9.9e3, 1e4, 9.99e5, 1e6, 9.9e6, 1e9, 5e9] {
+            assert!(short_rate(v).len() <= 4, "{} -> {}", v, short_rate(v));
+        }
+    }
+
+    /// 行色：上行有量 → 红，下行有量 → 绿，都没动 → 灰；关掉的灯不参与判断。
+    #[test]
+    fn row_color_red_for_upload_green_for_download() {
+        let mk = |up: f64, down: f64| Conn {
+            proto: "tcp".into(),
+            local_port: 1000,
+            peer: "1.2.3.4:443".into(),
+            state: "ESTAB".into(),
+            up_bps: up,
+            down_bps: down,
+            ..Default::default()
+        };
+        let both = ConnDirs::default();
+        assert!(both.up && both.down, "默认上行下行都亮");
+        assert_eq!(row_color(&mk(0.0, 0.0), both), theme::DIM);
+        assert_eq!(row_color(&mk(500.0, 0.0), both), TERM_UP);
+        assert_eq!(row_color(&mk(0.0, 500.0), both), TERM_DOWN);
+        assert_eq!(row_color(&mk(900.0, 100.0), both), TERM_UP);
+        assert_eq!(row_color(&mk(100.0, 900.0), both), TERM_DOWN);
+        // 关掉下行灯后只看上行：下行再大也不染绿
+        let up_only = ConnDirs { up: true, down: false };
+        assert_eq!(row_color(&mk(0.0, 900.0), up_only), theme::DIM);
+        assert_eq!(row_color(&mk(10.0, 900.0), up_only), TERM_UP);
+        // 关掉上行灯后只看下行
+        let down_only = ConnDirs { up: false, down: true };
+        assert_eq!(row_color(&mk(900.0, 0.0), down_only), theme::DIM);
+        assert_eq!(row_color(&mk(900.0, 10.0), down_only), TERM_DOWN);
     }
 
     #[test]
@@ -567,34 +663,6 @@ mod tests {
         c.domain.clear();
         let (_, peer, _, _) = conn_parts(&c);
         assert_eq!(peer, "20.205.243.168");
-    }
-
-    /// 方向开关仅选择用于行色的速率。
-    #[test]
-    fn conn_dirs_select_activity_for_row_color() {
-        let mk = |port: u16, up: f64, down: f64| Conn {
-            proto: "tcp".into(),
-            local_port: port,
-            peer: "1.2.3.4:443".into(),
-            state: "ESTAB".into(),
-            up_bps: up,
-            down_bps: down,
-            ..Default::default()
-        };
-        // a 上传猛、下载少；b 反过来；c 两个都平平
-        let a = mk(1000, 900.0, 10.0);
-        let b = mk(2000, 10.0, 900.0);
-        let c = mk(3000, 400.0, 400.0);
-
-        let up_only = ConnDirs { up: true, down: false };
-        assert_eq!(conn_metric(&a, up_only), 900.0);
-
-        let down_only = ConnDirs { up: false, down: true };
-        assert_eq!(conn_metric(&b, down_only), 900.0);
-        assert_eq!(conn_metric(&c, ConnDirs::default()), 800.0);
-
-        // 默认两盏都亮
-        assert!(ConnDirs::default().up && ConnDirs::default().down, "默认上行下行都亮");
     }
 
     /// 至少保留一个方向：把最后一边也关掉要被拒绝。
