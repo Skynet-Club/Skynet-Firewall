@@ -933,17 +933,21 @@ impl Sentinel {
         else {
             return;
         };
+        // 只统计「terminal 窗体里真正显示出来的行」：跟终端同源（terminal_history.rows），
+        // 被拦截应用的终端按设计是空的、没有行，灯就不能亮。以前直接扫 app.conn_list，
+        // 导致终端一片空白/全 0B 时两盏灯还在自己闪。
+        let demo = self.feed == Feed::Demo;
         let (mut up, mut down) = (0.0_f64, 0.0_f64);
-        for c in &app.conn_list {
-            let in_tab = match self.conn_tab {
-                ConnTab::Tcp => c.proto == "tcp",
-                ConnTab::Udp => c.proto != "tcp",
+        {
+            let (tcp, udp) = self.terminal_history.rows(app, demo);
+            let shown: &[&Conn] = match self.conn_tab {
+                ConnTab::Tcp => tcp.as_slice(),
+                ConnTab::Udp => udp.as_slice(),
             };
-            if !in_tab {
-                continue;
+            for c in shown {
+                up += c.up_bps;
+                down += c.down_bps;
             }
-            up += c.up_bps;
-            down += c.down_bps;
         }
         // 1 B/s 以下算「没动」：采样噪声不该让灯一直闪
         let now = std::time::Instant::now();
@@ -2070,6 +2074,30 @@ mod tests {
         assert!(
             s3.down_blink.is_none() && s3.up_blink.is_none(),
             "没有窗体就没有记录更新"
+        );
+    }
+
+    /// 被拦截应用的终端按设计是空的（没有行）：两盏灯不能自己闪。
+    #[test]
+    fn blink_stays_off_when_terminal_has_no_rows() {
+        let mut snap = snapshot(false);
+        snap.apps[0].blocked = true;
+        snap.apps[0].conn_list = vec![Conn {
+            proto: "tcp".into(),
+            local_port: 51000,
+            peer: "20.205.243.168:443".into(),
+            state: "ESTAB".into(),
+            up_bps: 500.0,
+            down_bps: 500.0,
+            ..Default::default()
+        }];
+        let mut s = Sentinel::for_test(snap);
+        s.selected = Some("k1".into());
+        s.detail_open = true;
+        s.update_blink();
+        assert!(
+            s.up_blink.is_none() && s.down_blink.is_none(),
+            "终端没有行（被拦截/空），灯不该闪"
         );
     }
 
