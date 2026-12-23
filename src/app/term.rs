@@ -380,7 +380,8 @@ pub(crate) fn short_rate(bps: f64) -> String {
 pub(crate) fn row_color(c: &Conn, dirs: ConnDirs) -> Color32 {
     let up = if dirs.up { c.up_bps } else { 0.0 };
     let down = if dirs.down { c.down_bps } else { 0.0 };
-    if up < 1.0 && down < 1.0 {
+    // 阈值 0.5 B/s：速率显示取整到 1B 的量也要染上方向色，免得「有数字还是灰的」。
+    if up < 0.5 && down < 0.5 {
         theme::DIM
     } else if up >= down {
         TERM_UP
@@ -436,14 +437,14 @@ pub(crate) fn conn_row(ui: &mut Ui, c: &Conn, dirs: ConnDirs) {
 
     // 方向速率：红=上行数据、绿=下行数据；该方向没数据或灯已关就压成暗绿。
     let up_txt = format!("↑{}", short_rate(c.up_bps));
-    let up_col = if dirs.up && c.up_bps >= 1.0 {
+    let up_col = if dirs.up && c.up_bps >= 0.5 {
         TERM_UP
     } else {
         MATRIX_DIM
     };
     p.text(pos2(x + rates_x, cy), Align2::LEFT_CENTER, up_txt, mono.clone(), up_col);
     let dn_txt = format!("↓{}", short_rate(c.down_bps));
-    let dn_col = if dirs.down && c.down_bps >= 1.0 {
+    let dn_col = if dirs.down && c.down_bps >= 0.5 {
         TERM_DOWN
     } else {
         MATRIX_DIM
@@ -566,6 +567,7 @@ mod tests {
         let both = ConnDirs::default();
         assert!(both.up && both.down, "默认上行下行都亮");
         assert_eq!(row_color(&mk(0.0, 0.0), both), theme::DIM);
+        assert_eq!(row_color(&mk(0.6, 0.0), both), TERM_UP, "≥0.5 B/s 就染色");
         assert_eq!(row_color(&mk(500.0, 0.0), both), TERM_UP);
         assert_eq!(row_color(&mk(0.0, 500.0), both), TERM_DOWN);
         assert_eq!(row_color(&mk(900.0, 100.0), both), TERM_UP);

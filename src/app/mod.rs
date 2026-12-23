@@ -1079,10 +1079,32 @@ impl Sentinel {
                 self.pinned = None;
             }
         }
-        // 用户没自己选过时，跟着第一行（列表按累计流量排，第一行就是最活跃的）。
+        // 用户没自己选过时：优先跟着「此刻最忙、有流量」的那一行，
+        // 现在选中的行一旦动起来就钉住不再跳；都没流量才退回第一行。
+        // 不能永远跟第一行：列表按累计流量排，第一名往往是早已安静的老应用，
+        // 详情卡终端一直灰着，看起来就像终端没数据/坏了。
         if !self.user_picked {
-            if let Some(first) = self.snap.apps.first() {
-                self.selected = Some(first.key.clone());
+            let current_bps = self
+                .selected
+                .as_ref()
+                .and_then(|k| self.snap.apps.iter().find(|a| &a.key == k))
+                .map(|a| a.bps())
+                .unwrap_or(0.0);
+            if current_bps < 1.0 {
+                let busy = self
+                    .snap
+                    .apps
+                    .iter()
+                    .filter(|a| a.bps() >= 1.0)
+                    .max_by(|a, b| a.bps().total_cmp(&b.bps()));
+                match busy {
+                    Some(a) => self.selected = Some(a.key.clone()),
+                    None => {
+                        if self.selected.is_none() {
+                            self.selected = self.snap.apps.first().map(|a| a.key.clone());
+                        }
+                    }
+                }
             }
         }
         if self.selected.is_none() {
@@ -1932,6 +1954,36 @@ mod tests {
         s.user_picked = true;
         s.sync_selection();
         assert_eq!(s.selected.as_deref(), Some("k2"));
+    }
+
+    /// 默认选中优先跟「此刻有流量」的行，别把详情卡终端定在早已安静的老应用上；
+    /// 选中的行只要还在动就钉住，别处更忙也不跳。
+    #[test]
+    fn selection_prefers_busy_app_and_sticks_while_it_moves() {
+        let mut snap = snapshot(false);
+        for a in &mut snap.apps {
+            a.up_bps = 0.0;
+            a.down_bps = 0.0;
+        }
+        snap.apps[1].up_bps = 50.0; // k2 在传，k1 安静
+        let mut s = Sentinel::for_test(snap.clone());
+        s.sync_selection();
+        assert_eq!(s.selected.as_deref(), Some("k2"), "应选有流量的 k2 而不是第一行 k1");
+
+        // 现在 k1 比 k2 更忙，但 k2 还在动：不该跳走
+        let mut snap2 = snap.clone();
+        snap2.apps[0].down_bps = 9_999.0;
+        s.snap = snap2;
+        s.sync_selection();
+        assert_eq!(s.selected.as_deref(), Some("k2"), "选中行还在动就不跟去别处");
+
+        // k2 安静了 → 改跟最忙的 k1
+        let mut snap3 = snap.clone();
+        snap3.apps[1].up_bps = 0.0;
+        snap3.apps[0].down_bps = 9_999.0;
+        s.snap = snap3;
+        s.sync_selection();
+        assert_eq!(s.selected.as_deref(), Some("k1"));
     }
 
 
